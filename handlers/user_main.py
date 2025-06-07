@@ -8,13 +8,14 @@ from aiogram.filters import StateFilter
 from bot_instance import bot
 
 from keyboards import filter_options_keyboard, keyword_filter_menu, user_filters_keyboard, \
-    get_matches_keyboard
+    get_matches_keyboard, favorites_keyboard, get_region_filter_keyboard
 from db import get_user_filters, get_filter_by_id, create_filter, save_filter_data_by_id, delete_filter_by_id, \
     get_all_keyword_by_filter_id, add_keyword_to_filter, remove_keyword_from_filter, clear_keywords_by_filter_id, \
-    get_shown_lots_by_filter_id, get_shown_announcements_by_filter_id
+    get_shown_lots_by_filter_id, get_shown_announcements_by_filter_id, add_to_favorites, get_user_favorites, \
+    remove_favorite, add_filter_region, remove_filter_region, get_regions_for_filter
 from db import get_lot_by_id, get_announcement_by_id
 from filter import find_and_show_initial_matches
-
+from regions_dict import REGION_CODES
 
 user_router = Router()
 
@@ -150,7 +151,7 @@ async def update_keywords(message: Message, state: FSMContext, bot: bot):
         await state.set_state(FilterStates.filter_param_selection)
 
 
-@user_router.callback_query(F.data == "back_to_filters")
+@user_router.callback_query(F.data.startswith("back_to_filters"))
 async def back_to_filter_menu(callback: CallbackQuery):
     await callback.message.edit_text(
         "🔧 Вы вернулись в меню фильтра.",
@@ -184,10 +185,7 @@ async def clear_keywords(callback: CallbackQuery, state: FSMContext):
     await state.set_state(FilterStates.filter_param_selection)
 
 
-
-
-
-
+###############################################################
 
 
 @user_router.message(F.text == "📂 Мои фильтры")
@@ -217,16 +215,17 @@ async def select_filter_callback(callback: CallbackQuery, state: FSMContext):
     await state.update_data(filter_id=filter_id, filter_name=filter["name"])
 
     keywords = get_all_keyword_by_filter_id(filter_id)
+    regions = get_regions_for_filter(filter_id)  # <-- вот тут заменили
+    region_names = [REGION_CODES.get(code, code) for code in regions]
 
     # Парсим данные фильтра
     data = json.loads(filter.get("filter_data", "{}"))
-    regions = data.get("regions", [])
     categories = data.get("categories", [])
 
     filter_info = (
         f"<b>📂 Фильтр:</b> {filter['name']}\n\n"
         f"<b>🔑 Ключевые слова:</b> {', '.join(keywords) if keywords else '—'}\n"
-        f"<b>📍 Регионы:</b> {', '.join(regions) if regions else '—'}\n"
+        f"<b>📍 Регионы:</b> {', '.join(region_names) if region_names else '—'}\n"
         f"<b>📦 Категории:</b> {', '.join(categories) if categories else '—'}"
     )
 
@@ -352,7 +351,7 @@ async def show_match_details(callback: CallbackQuery):
                 f"<b>👤 Заказчик:</b> {lot.get('customer_name_ru')}\n"
                 f"<b>📦 Кол-во:</b> {lot.get('count')}\n"
                 f"<b>💰 Сумма:</b> {lot.get('amount')} тг\n"
-                f"<b>🆔 ID:</b> {lot.get('id')}"
+                f"<b>🆔 ID:</b> {lot.get('trd_buy_number_anno')}"
             )
 
         elif match_type == "announcement":
@@ -371,7 +370,7 @@ async def show_match_details(callback: CallbackQuery):
                 f"<b>📅 Публикация:</b> {announcement.get('publish_date')}\n"
                 f"<b>📅 Начало приёма:</b> {announcement.get('start_date')}\n"
                 f"<b>💰 Общая сумма:</b> {announcement.get('total_sum')} тг\n"
-                f"<b>🆔 ID:</b> {announcement.get('id')}"
+                f"<b>🆔 ID:</b> {announcement.get('number_anno')}"
             )
         else:
             await callback.answer("Неверный тип совпадения.", show_alert=True)
@@ -379,11 +378,16 @@ async def show_match_details(callback: CallbackQuery):
 
         # Кнопки
         buttons = [
-            [InlineKeyboardButton(text="🔗 Перейти на сайт", url=link)],
-            [InlineKeyboardButton(
-                text="🔙 Назад",
-                callback_data=f"filter_matches_page:{filter_id}:{page}"  # Возврат на текущую страницу
-            )]
+            [  # Одна строка с двумя кнопками
+                InlineKeyboardButton(text="🔗 Перейти на сайт", url=link),
+                InlineKeyboardButton(text="⭐ В избранное", callback_data=f"add_favorite:{match_type}:{match_id}")
+            ],
+            [  # Отдельная строка — кнопка "Назад"
+                InlineKeyboardButton(
+                    text="🔙 Назад",
+                    callback_data=f"filter_matches_page:{filter_id}:{page}"
+                )
+            ]
         ]
 
         await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode='HTML')
@@ -391,19 +395,210 @@ async def show_match_details(callback: CallbackQuery):
         await callback.answer("Ошибка при показе совпадения.", show_alert=True)
         print(f"Ошибка в show_match_details: {e}")
 
-'''
 
-@user_router.callback_query(F.data == "keyword_clear_yes")
-async def clear_keywords(callback: CallbackQuery):
+###############################################################
+
+@user_router.message(F.text == "📜 Избранные объявления")
+async def show_user_favorites(message: Message):
+    user_id = message.from_user.id
+    favorites = get_user_favorites(user_id)  # функция из db.py — отдаёт список избранных объявлений
+
+    if not favorites:
+        await message.answer("У вас нет избранных объявлений.")
+        return
+
+    await message.answer(
+        "Ваши избранные объявления:",
+        reply_markup=favorites_keyboard(favorites, page=0)
+    )
+
+
+@user_router.callback_query(lambda c: c.data.startswith("add_favorite:"))
+async def handle_add_favorite(callback: CallbackQuery):
+    try:
+        user_id = callback.from_user.id
+        _, match_type, match_id = callback.data.split(":")
+        match_id = int(match_id)
+
+        success = add_to_favorites(match_id, match_type, user_id)
+
+        if success:
+            await callback.answer("Добавлено в избранное! ⭐", show_alert=True)
+        else:
+            await callback.answer("Уже в избранном.", show_alert=True)
+
+    except Exception as e:
+        print(f"[ERROR:add_favorite] {e}")
+        await callback.answer("Ошибка при добавлении.", show_alert=True)
+
+
+@user_router.callback_query(F.data.startswith("show_favorites_page:"))
+async def paginate_favorites(callback: CallbackQuery):
+    page = int(callback.data.split(":")[1])
     user_id = callback.from_user.id
-    filters = get_user_filters(user_id)
-    data = json.loads(filters.get("filter_data", "{}")) if filters else {}
-    data["keywords"] = []
-    save_user_filters(user_id, data)
+    favorites = get_user_favorites(user_id)
 
-    await callback.message.edit_text("✅ Все ключевые слова удалены.")
-    await callback.message.answer("🔧 Вернулись к меню фильтров:", reply_markup=filter_options_keyboard())
+    if not favorites:
+        await callback.message.edit_text("У вас ещё нет избранных.")
+        return
 
+    await callback.message.edit_text(
+        "Ваши избранные:",
+        reply_markup=favorites_keyboard(favorites, page)
+    )
+
+
+@user_router.callback_query(F.data.startswith("show_favorite_detail:"))
+async def show_favorite_detail(callback: CallbackQuery):
+    try:
+        _, match_type, match_id, page_str  = callback.data.split(":")
+        match_id = int(match_id)
+        user_id = callback.from_user.id
+        page = int(page_str)
+
+        if match_type == "lot":
+            lot = get_lot_by_id(match_id)
+            if not lot:
+                await callback.answer("Лот не найден.", show_alert=True)
+                return
+
+            trd_buy_number_anno = lot.get("trd_buy_number_anno", "").split("-")[0]
+            link = f"https://goszakup.gov.kz/ru/announce/index/{trd_buy_number_anno}"
+
+            text = (
+                f"📦 <b>Лот из избранного</b>\n\n"
+                f"<b>📄 Название:</b> {lot.get('name_ru')}\n"
+                f"<b>📝 Описание:</b> {lot.get('description_ru')}\n"
+                f"<b>👤 Заказчик:</b> {lot.get('customer_name_ru')}\n"
+                f"<b>📦 Кол-во:</b> {lot.get('count')}\n"
+                f"<b>💰 Сумма:</b> {lot.get('amount')} тг\n"
+                f"<b>🆔 ID:</b> {lot.get('trd_buy_number_anno')}"
+            )
+
+        elif match_type == "announcement":
+            announcement = get_announcement_by_id(match_id)
+            if not announcement:
+                await callback.answer("Объявление не найдено.", show_alert=True)
+                return
+
+            number = announcement.get("number_anno", "").split("-")[0]
+            link = f"https://goszakup.gov.kz/ru/announce/index/{number}"
+
+            text = (
+                f"📢 <b>Объявление из избранного</b>\n\n"
+                f"<b>📄 Название:</b> {announcement.get('name_ru')}\n"
+                f"<b>📅 Публикация:</b> {announcement.get('publish_date')}\n"
+                f"<b>📅 Начало приёма:</b> {announcement.get('start_date')}\n"
+                f"<b>💰 Общая сумма:</b> {announcement.get('total_sum')} тг\n"
+                f"🆔 <b>ID:</b> {announcement.get('id')}"
+            )
+
+        else:
+            await callback.answer("Неверный тип элемента.", show_alert=True)
+            return
+
+        buttons = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🔗 Перейти на сайт", url=link),
+                InlineKeyboardButton(text="🗑 Удалить из избранного",
+                                     callback_data=f"remove_favorite:{match_type}:{match_id}:{page}")
+            ],
+            [
+                InlineKeyboardButton(text="🔙 Назад", callback_data=f"show_favorites_page:{page}")
+            ]
+        ])
+
+        await callback.message.edit_text(text, reply_markup=buttons, parse_mode='HTML')
+
+    except Exception as e:
+        print(f"Ошибка в show_favorite_detail: {e}")
+        await callback.answer("Произошла ошибка.", show_alert=True)
+
+
+@user_router.callback_query(F.data.startswith("remove_favorite:"))
+async def remove_favorite_callback(callback: CallbackQuery):
+    _, match_type, match_id, page_str = callback.data.split(":")
+    user_id = callback.from_user.id
+    match_id = int(match_id)
+    page = int(page_str)
+
+    remove_favorite(match_id=match_id, match_type=match_type, user_id=user_id)
+
+    await callback.answer("Удалено из избранного.")
+
+    favorites = get_user_favorites(user_id)
+    if not favorites:
+        await callback.message.edit_text("У вас больше нет избранных.")
+        return
+
+    await callback.message.edit_text(
+        "Ваши избранные:",
+        reply_markup=favorites_keyboard(favorites, page=page)
+    )
+
+
+###############################################################
+
+
+@user_router.callback_query(F.data == "filter_region")
+async def open_region_keyboard(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    data = await state.get_data()
+    filter_id = data.get("filter_id")
+
+    if not filter_id:
+        await callback.message.answer("⚠️ Фильтр не выбран.")
+        return
+
+    keyboard = get_region_filter_keyboard(filter_id)
+    await callback.message.edit_text("Выберите регион для фильтра:", reply_markup=keyboard)
+
+
+@user_router.callback_query(F.data.startswith("select_region_"))
+async def handle_region_selection(callback: CallbackQuery, state: FSMContext):
+    try:
+        payload = callback.data.removeprefix("select_region_")  # "270000000:2"
+        region_code, page_str = payload.split(":")
+        page = int(page_str)
+    except ValueError:
+        await callback.answer("⚠️ Ошибка данных кнопки.")
+        return
+
+    region_name = REGION_CODES.get(region_code, "Неизвестный регион")
+    data = await state.get_data()
+    filter_id = data.get("filter_id")
+
+    if not filter_id:
+        await callback.message.answer("⚠️ Фильтр не выбран.")
+        return
+
+    added = await add_filter_region(filter_id, region_code)
+
+    if added:
+        await callback.answer(f"✅ Регион '{region_name}' добавлен", show_alert=False)
+    else:
+        removed = await remove_filter_region(filter_id, region_code)
+        if removed:
+            await callback.answer(f"❌ Регион '{region_name}' удалён из фильтра", show_alert=False)
+        else:
+            await callback.answer(f"⚠️ Не удалось удалить регион", show_alert=False)
+
+    updated_keyboard = get_region_filter_keyboard(filter_id=filter_id, page=page)
+    await callback.message.edit_reply_markup(reply_markup=updated_keyboard)
+
+
+@user_router.callback_query(F.data.startswith("region_page:"))
+async def region_page_callback(callback: CallbackQuery):
+    _, filter_id_str, page_str = callback.data.split(":")
+    filter_id = int(filter_id_str)
+    page = int(page_str)
+
+    keyboard = get_region_filter_keyboard(filter_id=filter_id, page=page)
+    await callback.message.edit_reply_markup(reply_markup=keyboard)
+    await callback.answer()
+
+
+'''
 
 
 @user_router.callback_query(F.data.startswith("filter_category"))
@@ -413,11 +608,6 @@ async def add_category_to_filter(callback: CallbackQuery):
 
 @user_router.callback_query(F.data.startswith("filter_amount"))
 async def add_amount_to_filter(callback: CallbackQuery):
-    await callback.answer()
-
-
-@user_router.callback_query(F.data.startswith("filter_region"))
-async def add_region_to_filter(callback: CallbackQuery):
     await callback.answer()
 
 

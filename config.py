@@ -9,6 +9,13 @@ ADMIN_IDS = list(map(int, os.getenv('ADMIN_IDS', '').split(',')))
 
 BASE_URL_LOTS = "https://ows.goszakup.gov.kz/v3/lots"
 BASE_URL_ANNOUNCEMENTS = "https://ows.goszakup.gov.kz/v3/trd-buy"
+BASE_URL_SITE = "https://goszakup.gov.kz/ru/announce/index"
+
+
+SEM_LIMIT = 5 # Кол-во запросов к сайту за раз
+MAX_RETRIES = 3 # Кол-во попыток запросов к сайту
+RETRY_DELAY = 2  # Задержки между попытками
+
 TARGET_LOTS_COUNT = 2500  # Желаемое общее количество записей
 TARGET_ANNOUNCEMENTS_COUNT = 2500  # Желаемое общее количество записей
 BATCH_SIZE = 500            # Размер пакета для запросов к API
@@ -18,6 +25,16 @@ PAGES_TO_FETCH = 2 # Количество страниц получаемых п
 REQUEST_DELAY_SECONDS = 3  # задержка между запросами к API (в секундах)
 USERS_PER_PAGE = 5
 ITEMS_PER_PAGE = 7
+
+ENABLE_ENRICH_LOGS = False
+ENABLE_UPDATE_LOTS_LOGS = False
+ENABLE_UPDATE_ANNOUNCEMENTS_LOGS = False
+
+LOG_DIR = "logs"                 # Папка для логов
+LOG_FILENAME = "bot.log"         # Имя основного лог-файла
+LOG_ROTATE_WHEN = "H"            # "H" = каждый час, "midnight" = каждый день
+LOG_ROTATE_INTERVAL = 1          # Интервал ротации (например, 1 час или 1 день)
+LOG_BACKUP_COUNT = 48            # Сколько старых логов хранить
 
 HEADERS = {
     "Authorization": f"Bearer {API_TOKEN}",

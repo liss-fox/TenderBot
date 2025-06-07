@@ -4,13 +4,12 @@ from aiogram.types import CallbackQuery, Message
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.filters import Command
 from db import approve_user, delete_user_by_id, get_user_by_db_id, get_all_users, get_user_by_telegram_id, \
-    get_all_users_keywords
+    get_all_keywords
 from keyboards import get_menu, admin_menu, generate_users_keyboard
-
-
 from config import ADMIN_IDS
 
 admin_router = Router()
+
 
 async def notify_admin(bot: Bot, data: dict, telegram_id: int):
 
@@ -158,36 +157,28 @@ async def delete_user(callback: CallbackQuery):
 
 @admin_router.message(F.text == "📜 Логи")
 async def send_logs_file(message: types.Message):
-    logs_dir = "logs"
-    files = sorted(
-        [f for f in os.listdir(logs_dir) if f.endswith(".txt")],
-        key=lambda x: os.path.getmtime(os.path.join(logs_dir, x)),
-        reverse=True
-    )
+    log_file = "logs/bot.log"
 
-    if not files:
-        await message.answer("⚠️ Логи пока не созданы.")
+    if not os.path.exists(log_file):
+        await message.answer("❌ Лог-файл не найден.")
         return
 
-    latest_log = os.path.join(logs_dir, files[0])
-    await message.answer_document(types.FSInputFile(latest_log), caption=f"🧾 Последние логи: {files[0]}")
+    await message.answer_document(types.FSInputFile(log_file), caption="📁 Текущий лог-файл: `bot.log`")
 
 
 @admin_router.message(F.text == "🗝️ Ключевые слова")
 async def send_all_keywords(message: types.Message):
-    users_keywords = get_all_users_keywords()
+    keywords = get_all_keywords()
 
-    if not users_keywords:
+    if not keywords:
         await message.answer("Ключевые слова не найдены.")
         return
 
-    result_lines = []
-    for full_name, keywords in users_keywords:
-        keywords_str = ", ".join(keywords)
-        result_lines.append(f"{full_name}: {keywords_str}")
+    # Объединяем все ключевые слова в одну строку через запятую
+    text = ", ".join(keywords)
 
-    text = "\n".join(result_lines)
+    # Обрезаем, если слишком длинно
     if len(text) > 4000:
         text = text[:3990] + "\n..."
 
-    await message.answer(f"🗝️ Ключевые слова пользователей:\n\n{text}")
+    await message.answer(f"🗝️ Активные ключевые слова:\n\n{text}")

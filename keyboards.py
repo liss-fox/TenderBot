@@ -2,15 +2,18 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config import USERS_PER_PAGE, ITEMS_PER_PAGE
-from db import get_shown_lots_by_filter_id, get_shown_announcements_by_filter_id
+from db import get_shown_lots_by_filter_id, get_shown_announcements_by_filter_id, get_regions_for_filter
 from datetime import datetime
+from regions_dict import REGION_CODES
+
 
 
 def get_menu():
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📂 Мои фильтры")],
-            [KeyboardButton(text="✨ Создать фильтр")]
+            [KeyboardButton(text="✨ Создать фильтр")],
+            [KeyboardButton(text="📜 Избранные объявления")]
         ],
         resize_keyboard=True,  # чтобы кнопки подгонялись под экран
         one_time_keyboard=False, # оставить клавиатуру после нажатия
@@ -20,10 +23,10 @@ def get_menu():
 def admin_menu():
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="👥 Пользователи")],
-            [KeyboardButton(text="📜 Логи")],
-            [KeyboardButton(text="🔄 Синхронизировать категории")],
-            [KeyboardButton(text="🗝️ Ключевые слова")]
+            [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="📜 Логи")],
+            [KeyboardButton(text="🔄 Синхронизировать категории"), KeyboardButton(text="🗝️ Ключевые слова")],
+            [KeyboardButton(text="📂 Мои фильтры"), KeyboardButton(text="✨ Создать фильтр")],
+            [KeyboardButton(text="📜 Избранные объявления")]
         ],
         resize_keyboard=True,
         one_time_keyboard=False,
@@ -50,8 +53,6 @@ def filter_options_keyboard():
     ])
     return keyboard
 
-
-
 def keyword_filter_menu():
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -66,9 +67,7 @@ def keyword_filter_menu():
     return keyboard
 
 
-
-
-#############################################3
+#############################################
 
 def generate_users_keyboard(users, page: int) -> InlineKeyboardMarkup:
     start = page * USERS_PER_PAGE
@@ -154,3 +153,64 @@ def get_matches_keyboard(user_id: int, filter_id: int, page: int = 1) -> InlineK
     keyboard_buttons.append([InlineKeyboardButton(text="🔙 Вернуться к фильтрам", callback_data="back_to_filter_list")])
 
     return InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+
+
+#############################################
+
+def favorites_keyboard(favorites: list[dict], page: int = 0) -> InlineKeyboardMarkup:
+    start = page * ITEMS_PER_PAGE
+    end = start + ITEMS_PER_PAGE
+    total_pages = (len(favorites) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE
+    current_page_items = favorites[start:end]
+
+    buttons = []
+
+    for fav in current_page_items:
+        text = f"{fav['name']}"
+        cb_data = f"show_favorite_detail:{fav['match_type']}:{fav['match_id']}:{page}"
+        buttons.append([InlineKeyboardButton(text=text, callback_data=cb_data)])
+
+    nav_buttons = []
+    if page > 0:
+        nav_buttons.append(InlineKeyboardButton(text="⬅️ Назад", callback_data=f"show_favorites_page:{page - 1}"))
+    if page < total_pages - 1:
+        nav_buttons.append(InlineKeyboardButton(text="➡️ Далее", callback_data=f"show_favorites_page:{page + 1}"))
+
+    if nav_buttons:
+        buttons.append(nav_buttons)
+
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_region_filter_keyboard(filter_id: int, page: int = 0) -> InlineKeyboardMarkup:
+    region_items = list(REGION_CODES.items())
+    total_pages = (len(region_items) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE
+    start = page * ITEMS_PER_PAGE
+    end = start + ITEMS_PER_PAGE
+    current_page = region_items[start:end]
+
+    selected_region_codes = get_regions_for_filter(filter_id)
+
+    buttons = []
+
+    for code, name in current_page:
+        is_selected = code in selected_region_codes
+        text = f"✅ {name}" if is_selected else name
+        cb_data = f"select_region_{code}:{page}"
+        buttons.append([InlineKeyboardButton(text=text, callback_data=cb_data)])
+
+    nav_buttons = []
+    if page > 0:
+        nav_buttons.append(InlineKeyboardButton(text="⬅️ Назад", callback_data=f"region_page:{filter_id}:{page - 1}"))
+    if page < total_pages - 1:
+        nav_buttons.append(InlineKeyboardButton(text="➡️ Далее", callback_data=f"region_page:{filter_id}:{page + 1}"))
+
+    if nav_buttons:
+        buttons.append(nav_buttons)
+
+    # Добавляем кнопку "К разделам"
+    buttons.append([InlineKeyboardButton(text="↩️ К разделам", callback_data=f"back_to_filters:{filter_id}")])
+
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+

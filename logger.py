@@ -1,39 +1,52 @@
 import logging
 import os
-from datetime import datetime
+from logging.handlers import TimedRotatingFileHandler
 
-# Папка для логов
-LOG_DIR = "logs"
+from config import LOG_DIR, LOG_FILENAME, LOG_ROTATE_WHEN, LOG_ROTATE_INTERVAL, LOG_BACKUP_COUNT
+
+LOG_ENCODING = "utf-8"           # Кодировка файла логов
+LOG_LEVEL = logging.INFO         # Уровень логирования
+
+# === СОЗДАНИЕ ПАПКИ ===
 os.makedirs(LOG_DIR, exist_ok=True)
 
-# Формируем имя файла: logs/2025-05-27_14.txt
-log_filename = datetime.now().strftime("%Y-%m-%d_%H") + ".txt"
-log_path = os.path.join(LOG_DIR, log_filename)
+# === НАСТРОЙКА ЛОГГЕРА ===
+logger = logging.getLogger()
+logger.setLevel(LOG_LEVEL)
 
-# Настройка логгера
-logging.basicConfig(
-    level=logging.INFO,
-    format="[%(asctime)s] [%(levelname)s] %(message)s",
-    datefmt="%H:%M",
-    handlers=[
-        logging.FileHandler(log_path, encoding='utf-8'),
-        logging.StreamHandler()
-    ]
+# Формат вывода логов
+formatter = logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s", datefmt="%H:%M")
+
+# Хендлер для записи в файл с ротацией
+log_path = os.path.join(LOG_DIR, LOG_FILENAME)
+file_handler = TimedRotatingFileHandler(
+    log_path,
+    when=LOG_ROTATE_WHEN,
+    interval=LOG_ROTATE_INTERVAL,
+    backupCount=LOG_BACKUP_COUNT,
+    encoding=LOG_ENCODING
 )
+file_handler.setFormatter(formatter)
 
+# Хендлер для вывода в консоль
+stream_handler = logging.StreamHandler()
+stream_handler.setFormatter(formatter)
 
+# Сброс старых хендлеров, если уже были
+logger.handlers = []
+logger.addHandler(file_handler)
+logger.addHandler(stream_handler)
+
+# === УНИВЕРСАЛЬНАЯ ФУНКЦИЯ ДЛЯ ЛОГИРОВАНИЯ ===
 def log(message: str, level: str = "info"):
-    """ Универсальный логгер: пишет и в консоль, и в файл """
-    #print(message)  # как ты хочешь — остаётся
-
     level = level.lower()
     if level == "info":
-        logging.info(message)
+        logger.info(message)
     elif level == "warning":
-        logging.warning(message)
+        logger.warning(message)
     elif level == "error":
-        logging.error(message)
+        logger.error(message)
     elif level == "debug":
-        logging.debug(message)
+        logger.debug(message)
     else:
-        logging.info(message)
+        logger.info(message)

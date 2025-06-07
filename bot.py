@@ -52,13 +52,8 @@ async def main():
     # ✅ Запускаем парсер в фоне
     asyncio.create_task(run_parcer_loop(bot))
 
-    print("[🚀] Запуск бота...", flush=True)
+    log("[🚀] Запуск бота...")
     await dp.start_polling(bot)
 
 if __name__ == '__main__':
     asyncio.run(main())
-
-
-'''
-реализовать у админа кнопку активные ключевые слова
-'''

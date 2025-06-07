@@ -1,4 +1,5 @@
 import sqlite3
+from collections import defaultdict
 from datetime import datetime
 import requests
 import json
@@ -98,13 +99,43 @@ def init_db():
         CREATE TABLE IF NOT EXISTS announcements (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             announcement_id INTEGER UNIQUE,
-            number_anno TEXT,
+            number_anno TEXT,  
             name_ru TEXT,
             publish_date TEXT,
             start_date TEXT,
             end_date TEXT,
             org_bin TEXT,
             total_sum REAL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS filter_regions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            filter_id INTEGER NOT NULL,
+            region_code TEXT NOT NULL,
+            FOREIGN KEY(filter_id) REFERENCES filters(id)
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS favorites (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            match_id INTEGER NOT NULL,
+            match_type TEXT NOT NULL CHECK(match_type IN ('lot', 'announcement')),
+            user_id INTEGER NOT NULL,
+            added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS tender_regions (
+            id INTEGER PRIMARY KEY,
+            tender_id INTEGER NOT NULL,
+            tender_type TEXT NOT NULL CHECK(tender_type IN ('lot', 'announcement')),
+            region_info TEXT,
+            region_code TEXT,
+            region_name TEXT
         )
     """)
 
@@ -135,6 +166,7 @@ def init_db():
         "CREATE INDEX IF NOT EXISTS idx_announcements_name_ru ON announcements(name_ru);")  # для поиска по ключевым словам
     cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_filter_keyword_unique ON filter_keywords(filter_id, keyword);")
 
+    cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tender_regions_tender_id ON tender_regions(tender_id);")
 
 
     cursor.execute("PRAGMA foreign_keys = ON")
@@ -409,7 +441,6 @@ def insert_announcements(announcements):
     return inserted
 
 
-
 def get_recent_lot_ids(limit):
     with sqlite3.connect("main.db") as conn:
         cursor = conn.cursor()
@@ -462,6 +493,11 @@ def delete_oldest_lots(count):
             WHERE lot_id IN ({','.join('?' for _ in ids_to_delete)})
         """, ids_to_delete)
 
+        cursor.execute(f"""
+            DELETE FROM favorites
+            WHERE match_type = 'lot' AND match_id IN ({','.join('?' for _ in ids_to_delete)})
+        """, ids_to_delete)
+
     conn.commit()
     conn.close()
     return deleted_count
@@ -492,6 +528,12 @@ def delete_oldest_announcements(count):
         cursor.execute(f"""
             DELETE FROM shown_announcements
             WHERE announcement_id IN ({','.join('?' for _ in ids_to_delete)})
+        """, ids_to_delete)
+
+        # Удаляем связанные записи из favourites
+        cursor.execute(f"""
+            DELETE FROM favorites
+            WHERE match_type = 'announcement' AND match_id IN ({','.join('?' for _ in ids_to_delete)})
         """, ids_to_delete)
 
     conn.commit()
@@ -663,28 +705,217 @@ def save_matches_to_shown_tables(user_id, filter_id, matched_items):
 
 ####################################################
 
-def get_all_users_keywords():
+def get_all_keywords():
     conn = sqlite3.connect("main.db")
-    conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
 
-    cursor.execute("SELECT id, first_name, last_name FROM users")
-    users = cursor.fetchall()
-
-    result = []
-    for user in users:
-        user_id = user["id"]
-        full_name = f"{user['first_name'] or ''} {user['last_name'] or ''}".strip()
-
-        cursor.execute("""
-            SELECT fk.keyword FROM filter_keywords fk
-            JOIN filters f ON fk.filter_id = f.id
-            WHERE f.user_id = ?
-        """, (user_id,))
-        keywords = [row["keyword"] for row in cursor.fetchall()]
-
-        if keywords:
-            result.append((full_name, keywords))
+    cursor.execute("SELECT keyword FROM filter_keywords")
+    rows = cursor.fetchall()
 
     conn.close()
-    return result
+
+    return [row[0] for row in rows]
+
+
+####################################################
+
+
+def add_to_favorites(match_id: int, match_type: str, user_id: int) -> bool:
+    conn = sqlite3.connect("main.db")
+    cursor = conn.cursor()
+
+    try:
+
+        cursor.execute("""
+            SELECT 1 FROM favorites 
+            WHERE match_id = ? AND match_type = ? AND user_id = ?
+        """, (match_id, match_type, user_id))
+
+        if cursor.fetchone():
+            return False  # Уже есть в избранном
+
+        # Вставка новой записи
+        cursor.execute("""
+            INSERT INTO favorites (match_id, match_type, user_id)
+            VALUES (?, ?, ?)
+        """, (match_id, match_type, user_id))
+
+        conn.commit()
+        return True
+
+    except Exception as e:
+        print(f"[DB ERROR] Не удалось добавить в избранное: {e}")
+        return False
+
+    finally:
+        conn.close()
+
+
+def remove_favorite(match_id: int, match_type: str, user_id: int):
+    conn = sqlite3.connect("main.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "DELETE FROM favorites WHERE match_id = ? AND match_type = ? AND user_id = ?",
+        (match_id, match_type, user_id)
+    )
+
+    conn.commit()
+    conn.close()
+
+
+def get_user_favorites(user_id: int) -> list[dict]:
+    conn = sqlite3.connect("main.db")
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        SELECT match_id, match_type FROM favorites
+        WHERE user_id = ?
+        ORDER BY added_at DESC
+    """, (user_id,))
+
+    rows = cursor.fetchall()
+    conn.close()
+
+    favorites = []
+
+    for match_id, match_type in rows:
+        name = "Без названия"
+        if match_type == "lot":
+            lot = get_lot_by_id(match_id)
+            if lot:
+                name = lot.get("name_ru", name)
+        elif match_type == "announcement":
+            ann = get_announcement_by_id(match_id)
+            if ann:
+                name = ann.get("name_ru", name)
+
+        favorites.append({
+            'match_id': match_id,
+            'match_type': match_type,
+            'name': name
+        })
+
+    return favorites
+
+############################
+
+def save_tender_regions(items: list[dict], tender_type: str):
+    if tender_type not in ("lot", "announcement"):
+        raise ValueError(f"Некорректный тип tender_type: {tender_type}")
+
+    conn = sqlite3.connect("main.db")
+    cursor = conn.cursor()
+
+    for item in items:
+        try:
+            cursor.execute("""
+                INSERT INTO tender_regions (tender_id, tender_type, region_code, region_name, region_info)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(tender_id) DO UPDATE SET
+                    region_code = excluded.region_code,
+                    region_name = excluded.region_name,
+                    region_info = excluded.region_info,
+                    tender_type = excluded.tender_type
+            """, (
+                item["id"],
+                tender_type,
+                item.get("region_code", ""),
+                item.get("region_name", ""),
+                item.get("region_info", "")
+            ))
+        except Exception as e:
+            log(f"[DB] Ошибка при вставке/обновлении региона для ID={item['id']}: {e}")
+
+    conn.commit()
+    conn.close()
+    log(f"[DB] Успешно записано {len(items)} записей в tender_regions.")
+
+
+async def add_filter_region(filter_id: int, region_code: str) -> bool:
+    conn = sqlite3.connect("main.db")
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        SELECT 1 FROM filter_regions WHERE filter_id = ? AND region_code = ?
+    """, (filter_id, region_code))
+    exists = cursor.fetchone()
+
+    if exists:
+        conn.close()
+        return False
+
+    cursor.execute("""
+        INSERT INTO filter_regions (filter_id, region_code)
+        VALUES (?, ?)
+    """, (filter_id, region_code))
+    conn.commit()
+    conn.close()
+    return True
+
+
+async def remove_filter_region(filter_id: int, region_code: str) -> bool:
+    conn = sqlite3.connect("main.db")
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        DELETE FROM filter_regions 
+        WHERE filter_id = ? AND region_code = ?
+    """, (filter_id, region_code))
+
+    deleted = cursor.rowcount > 0  # True, если была строка для удаления
+
+    conn.commit()
+    conn.close()
+    return deleted
+
+
+def get_lot_regions(lot_id: int) -> list[str]:
+    conn = sqlite3.connect("main.db")
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        SELECT region_code
+        FROM tender_regions
+        WHERE tender_id = ? AND tender_type = 'lot'
+    """, (lot_id,))
+
+    rows = cursor.fetchall()
+    conn.close()
+
+    return [row[0] for row in rows if row[0]]
+
+
+def get_filters_regions() -> dict[int, list[str]]:
+    conn = sqlite3.connect("main.db")
+    cursor = conn.cursor()
+
+    query = """
+        SELECT filter_id, region_code
+        FROM filter_regions
+    """
+    cursor.execute(query)
+    rows = cursor.fetchall()
+    conn.close()
+
+    result = defaultdict(list)
+    for filter_id, region_code in rows:
+        result[filter_id].append(region_code)
+
+    return dict(result)
+
+
+def get_regions_for_filter(filter_id: int) -> list[str]:
+    conn = sqlite3.connect("main.db")
+    cursor = conn.cursor()
+
+    query = """
+        SELECT region_code
+        FROM filter_regions
+        WHERE filter_id = ?
+    """
+    cursor.execute(query, (filter_id,))
+    rows = cursor.fetchall()
+    conn.close()
+
+    return [row[0] for row in rows]
