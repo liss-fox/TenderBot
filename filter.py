@@ -39,9 +39,15 @@ def filter_by_regions(filtered_lots: list[tuple[dict, int, str]]) -> list[tuple[
     for lot, filter_id, keyword in filtered_lots:
         lot_region_code = lot.get("region_code", "")
         if not lot_region_code:
+            continue  # если у самого лота нет региона — можно не добавлять (или по ситуации)
+
+        filter_region_codes = filters_regions_map.get(filter_id)
+
+        if not filter_region_codes:
+            # пользователь не указал ни одного региона — значит, хочет все
+            result.append((lot, filter_id, keyword))
             continue
 
-        filter_region_codes = filters_regions_map.get(filter_id, [])
         for filter_region_code in filter_region_codes:
             if lot_region_code.startswith(filter_region_code[:2]):
                 result.append((lot, filter_id, keyword))

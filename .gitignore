@@ -16,5 +16,7 @@ Dockerfile
 
 # Другие временные файлы
 logs/
+db_backups/
 *.log
-"main.db" 
+main.db
+.env
