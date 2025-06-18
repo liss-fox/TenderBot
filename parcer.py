@@ -2,7 +2,7 @@ import requests
 import asyncio
 from config import BASE_URL_LOTS, HEADERS, BATCH_SIZE, TARGET_LOTS_COUNT, PRIMARY_IMPORT_THRESHOLD, ID_CHECK_LIMIT, \
     BASE_URL_ANNOUNCEMENTS, TARGET_ANNOUNCEMENTS_COUNT, PAGES_TO_FETCH, REQUEST_DELAY_SECONDS, ENABLE_UPDATE_LOTS_LOGS, \
-    ENABLE_UPDATE_ANNOUNCEMENTS_LOGS
+    ENABLE_UPDATE_ANNOUNCEMENTS_LOGS, ENABLE_LOTS_SYNC, ENABLE_ANNOUNCEMENTS_SYNC
 from db import insert_lots, count_lots, get_recent_lot_ids, delete_oldest_lots, get_recent_announcement_ids, \
     delete_oldest_announcements, insert_announcements, count_announcements
 from filter import filter_new_lots, filter_new_announcements
@@ -12,26 +12,32 @@ from logger import log
 
 async def sync_lots_and_announcements(bot):
     # Синхронизация лотов
-    current_lots_count = count_lots()
-    log(f"В базе данных {current_lots_count} записей лотов из {TARGET_LOTS_COUNT} допустимых.")
+    if ENABLE_LOTS_SYNC:
+        current_lots_count = count_lots()
+        log(f"В базе данных {current_lots_count} записей лотов из {TARGET_LOTS_COUNT} допустимых.")
 
-    if current_lots_count < PRIMARY_IMPORT_THRESHOLD:
-        log("Недостаточно данных лотов — запускается первичная инициализация.")
-        await initialize_lots_database()
+        if current_lots_count < PRIMARY_IMPORT_THRESHOLD:
+            log("Недостаточно данных лотов — запускается первичная инициализация.")
+            await initialize_lots_database()
+        else:
+            log("Данных лотов достаточно — запускается процедура обновления.")
+            await update_lots(bot)
     else:
-        log("Данных лотов достаточно — запускается процедура обновления.")
-        await update_lots(bot)
+        log("Парсинг лотов отключён — синхронизация лотов не выполняется.")
 
     # Синхронизация объявлений
-    current_announcements_count = count_announcements()
-    log(f" В базе данных {current_announcements_count} записей объявлений из {TARGET_ANNOUNCEMENTS_COUNT} допустимых.")
+    if ENABLE_ANNOUNCEMENTS_SYNC:
+        current_announcements_count = count_announcements()
+        log(f" В базе данных {current_announcements_count} записей объявлений из {TARGET_ANNOUNCEMENTS_COUNT} допустимых.")
 
-    if current_announcements_count < PRIMARY_IMPORT_THRESHOLD:
-        log("Недостаточно данных объявлений — запускается первичная инициализация.")
-        await initialize_announcements_database()
+        if current_announcements_count < PRIMARY_IMPORT_THRESHOLD:
+            log("Недостаточно данных объявлений — запускается первичная инициализация.")
+            await initialize_announcements_database()
+        else:
+            log("Данных объявлений достаточно — запускается процедура обновления.")
+            await update_announcements(bot)
     else:
-        log("Данных объявлений достаточно — запускается процедура обновления.")
-        await update_announcements(bot)
+        log("Парсинг объявлений отключён — синхронизация объявлений не выполняется.")
 
 #####################################
 

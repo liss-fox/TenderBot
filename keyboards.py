@@ -41,14 +41,6 @@ def filter_options_keyboard():
         [
             InlineKeyboardButton(text="💰 Сумма", callback_data="filter_amount"),
             InlineKeyboardButton(text="🌍 Регион", callback_data="filter_region")
-        ],
-        [
-            InlineKeyboardButton(text="📌 Статус", callback_data="filter_status"),
-            InlineKeyboardButton(text="⚠️ Демпинг", callback_data="filter_dumping")
-        ],
-        [
-            InlineKeyboardButton(text="📂 Категория", callback_data="filter_category"),
-            InlineKeyboardButton(text="📞 Консультации", callback_data="filter_consulting")
         ]
     ])
     return keyboard

@@ -8,7 +8,7 @@ from db import get_all_filter_keywords_with_filter_ids, get_filter_by_id, get_us
     get_filters_regions
 from keyboards import get_matches_keyboard
 from logger import log
-
+from config import ENABLE_LOTS_SYNC,ENABLE_ANNOUNCEMENTS_SYNC
 
 #####################################################
 
@@ -151,8 +151,8 @@ async def send_announcement_to_user(bot, user_id, announcement, filter_data):
         f"🔔 <b>Новое объявление!</b>\n"
         f"📢 <b>Объявление по фильтру:</b> <b>{filter_data['name']}</b>\n\n"
         f"📌 <b>Название:</b> {announcement.get('name_ru')}\n"
-        f"🗓️ <b>Дата публикации:</b> {announcement.get('publish_date')}\n"
         f"📅 <b>Начало приема заявок:</b> {announcement.get('start_date')}\n"
+        f"📅 <b>Окончание приема заявок:</b> {announcement.get('end_date')}\n"
         f"💰 <b>Сумма:</b> {announcement.get('total_sum')} тг\n"
         f"🆔 <b>ID:</b> {announcement.get('id')}"
     )
@@ -202,44 +202,47 @@ async def filter_new_announcements(new_announcements: list, bot):
 #####################################################
 
 async def find_and_show_initial_matches(bot, user_id, filter_id, new_keywords):
-    all_lots = get_all_lots()
-    all_announcements = get_all_announcements()
-
     matched_items_to_save = []
 
-    for lot in all_lots:
-        matched_keyword_for_item = None
-        for kw in new_keywords:
-            # Проверяем совпадение ключевого слова
-            if kw in lot["name_ru"].lower() or kw in lot["description_ru"].lower():
-                matched_keyword_for_item = kw
-                break  # Берем первое совпавшее ключевое слово
+    if ENABLE_LOTS_SYNC:
+        all_lots = get_all_lots()
 
-        if matched_keyword_for_item:
-            matched_items_to_save.append({
-                "type": "lot",
-                "id": lot["id"],
-                "lot_id": lot["lot_id"],
-                "title": lot["name_ru"],
-                "filter_keyword": matched_keyword_for_item  # Добавляем найденное ключевое слово
-            })
+        for lot in all_lots:
+            matched_keyword_for_item = None
+            for kw in new_keywords:
+                # Проверяем совпадение ключевого слова
+                if kw in lot["name_ru"].lower() or kw in lot["description_ru"].lower():
+                    matched_keyword_for_item = kw
+                    break  # Берем первое совпавшее ключевое слово
 
-    for ann in all_announcements:
-        matched_keyword_for_item = None
-        for kw in new_keywords:
-            # Проверяем совпадение ключевого слова
-            if kw in ann["name_ru"].lower():  # В объявлениях, судя по коду, поиск только по name_ru
-                matched_keyword_for_item = kw
-                break  # Берем первое совпавшее ключевое слово
+            if matched_keyword_for_item:
+                matched_items_to_save.append({
+                    "type": "lot",
+                    "id": lot["id"],
+                    "lot_id": lot["lot_id"],
+                    "title": lot["name_ru"],
+                    "filter_keyword": matched_keyword_for_item  # Добавляем найденное ключевое слово
+                })
 
-        if matched_keyword_for_item:
-            matched_items_to_save.append({
-                "type": "announcement",
-                "id": ann["id"],
-                "announcement_id": ann["announcement_id"],
-                "title": ann["name_ru"],
-                "filter_keyword": matched_keyword_for_item  # Добавляем найденное ключевое слово
-            })
+    if ENABLE_ANNOUNCEMENTS_SYNC:
+        all_announcements = get_all_announcements()
+
+        for ann in all_announcements:
+            matched_keyword_for_item = None
+            for kw in new_keywords:
+                # Проверяем совпадение ключевого слова
+                if kw in ann["name_ru"].lower():  # В объявлениях, судя по коду, поиск только по name_ru
+                    matched_keyword_for_item = kw
+                    break  # Берем первое совпавшее ключевое слово
+
+            if matched_keyword_for_item:
+                matched_items_to_save.append({
+                    "type": "announcement",
+                    "id": ann["id"],
+                    "announcement_id": ann["announcement_id"],
+                    "title": ann["name_ru"],
+                    "filter_keyword": matched_keyword_for_item  # Добавляем найденное ключевое слово
+                })
 
     save_matches_to_shown_tables(user_id, filter_id, matched_items_to_save)
 

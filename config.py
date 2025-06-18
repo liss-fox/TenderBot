@@ -30,6 +30,9 @@ ENABLE_ENRICH_LOGS = False
 ENABLE_UPDATE_LOTS_LOGS = False
 ENABLE_UPDATE_ANNOUNCEMENTS_LOGS = False
 
+ENABLE_LOTS_SYNC = False  # если False — парсинг лотов отключен
+ENABLE_ANNOUNCEMENTS_SYNC = True  # если False — парсинг лотов отключен
+
 LOG_DIR = "logs"                 # Папка для логов
 LOG_FILENAME = "bot.log"         # Имя основного лог-файла
 LOG_ROTATE_WHEN = "H"            # "H" = каждый час, "midnight" = каждый день

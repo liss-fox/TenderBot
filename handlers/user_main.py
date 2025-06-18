@@ -367,8 +367,8 @@ async def show_match_details(callback: CallbackQuery):
                 f"📢 <b>Детали объявления</b>\n"
                 f"🔍 Совпадение с фильтром: <b>{filter_data['name']}</b>\n\n"
                 f"<b>📄 Название:</b> {announcement.get('name_ru')}\n"
-                f"<b>📅 Публикация:</b> {announcement.get('publish_date')}\n"
-                f"<b>📅 Начало приёма:</b> {announcement.get('start_date')}\n"
+                f"<b>📅 Начало приёма заявок:</b> {announcement.get('start_date')}\n"
+                f"<b>📅 Окончание приема заявок:</b> {announcement.get('end_date')}\n"        
                 f"<b>💰 Общая сумма:</b> {announcement.get('total_sum')} тг\n"
                 f"<b>🆔 ID:</b> {announcement.get('number_anno')}"
             )
