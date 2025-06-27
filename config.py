@@ -6,6 +6,8 @@ load_dotenv()
 BOT_TOKEN = os.getenv('BOT_TOKEN')
 API_TOKEN = os.getenv('API_TOKEN')
 ADMIN_IDS = list(map(int, os.getenv('ADMIN_IDS', '').split(',')))
+PAY_CARD_NUMBER = os.getenv('PAY_CARD_NUMBER')
+BANK_NAME = "KASPI BANK"
 
 BASE_URL_LOTS = "https://ows.goszakup.gov.kz/v3/lots"
 BASE_URL_ANNOUNCEMENTS = "https://ows.goszakup.gov.kz/v3/trd-buy"
@@ -18,10 +20,10 @@ RETRY_DELAY = 2  # Задержки между попытками
 
 TARGET_LOTS_COUNT = 2500  # Желаемое общее количество записей
 TARGET_ANNOUNCEMENTS_COUNT = 2500  # Желаемое общее количество записей
-BATCH_SIZE = 500            # Размер пакета для запросов к API
+BATCH_SIZE = 200            # Размер пакета для запросов к API
 PRIMARY_IMPORT_THRESHOLD = 10  # Если в БД <10 записей — считаем, что это первичный импорт
-ID_CHECK_LIMIT = 1500 # Число для выборки из базы
-PAGES_TO_FETCH = 2 # Количество страниц получаемых по API для поддержания актуальности
+ID_CHECK_LIMIT = 1000 # Число для выборки из базы
+PAGES_TO_FETCH = 1 # Количество страниц получаемых по API для поддержания актуальности
 REQUEST_DELAY_SECONDS = 3  # задержка между запросами к API (в секундах)
 USERS_PER_PAGE = 5
 ITEMS_PER_PAGE = 7
@@ -47,3 +49,6 @@ HEADERS = {
 # Настройки обновления
 UPDATE_INTERVAL_SECONDS = 5 * 60  # Интервал обновления: 10 минут (в секундах)
 
+CHECK_ACTIVE_SUBSCRIPTIONS_INTERVAL = 1 # In hours
+
+KEYWORD_LIMIT_NOTIFICATION_COOLDOWN_HOURS = 1 # In hours

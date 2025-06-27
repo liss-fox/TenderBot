@@ -1,4 +1,4 @@
-from aiogram import Router, F
+from aiogram import Router
 from aiogram.types import Message
 from aiogram.fsm.context import FSMContext
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -6,6 +6,7 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from states import Registration
 from db import add_user
 from handlers.admin import notify_admin
+from keyboards import get_menu
 
 register_router = Router()
 
@@ -52,7 +53,22 @@ async def reg_comment(message: Message, state: FSMContext):
     
     await notify_admin(message.bot, data, telegram_id)
     
-    await message.answer("✅ Спасибо! Ваша заявка отправлена на рассмотрение.")
+    # Сообщение о подписке и кнопка активации пробной
+    await message.answer("✅ Спасибо! Вы успешно зарегистрированы.")
+    await message.answer(
+        "ℹ️ **У вас еще нет активной подписки.**\n"
+        "К сожалению, без подписки вы не сможете пользоваться основными функциями бота, такими как создание фильтров и получение уведомлений о новых объявлениях.\n\n"
+        "🎁 Но у вас есть возможность **активировать бесплатную пробную подписку** прямо сейчас, чтобы оценить все возможности бота!\n\n"
+        "Нажмите кнопку ниже, чтобы начать пользоваться ботом."
+    )
+
+    activate_trial_button = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🚀 Активировать пробную подписку", callback_data=f"activate_trial_{telegram_id}")
+        ]
+    ])
+    await message.answer("👇", reply_markup=activate_trial_button) # Отправляем кнопку
+    
     await state.clear()
 
     

@@ -1,3 +1,4 @@
+from typing import Optional
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -11,12 +12,11 @@ from regions_dict import REGION_CODES
 def get_menu():
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="📂 Мои фильтры")],
-            [KeyboardButton(text="✨ Создать фильтр")],
-            [KeyboardButton(text="📜 Избранные объявления")]
+            [KeyboardButton(text="📂 Мои фильтры"), KeyboardButton(text="✨ Создать фильтр")],
+            [KeyboardButton(text="💰 Подписка") , KeyboardButton(text="📜 Избранные объявления")]
         ],
-        resize_keyboard=True,  # чтобы кнопки подгонялись под экран
-        one_time_keyboard=False, # оставить клавиатуру после нажатия
+        resize_keyboard=True,
+        one_time_keyboard=False,
         input_field_placeholder="🚀 Воспользуйтесь меню:"
     )
 
@@ -24,7 +24,7 @@ def admin_menu():
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="📜 Логи")],
-            [KeyboardButton(text="🔄 Синхронизировать категории"), KeyboardButton(text="🗝️ Ключевые слова")],
+            [KeyboardButton(text="💰 Цены"), KeyboardButton(text="🗝️ Ключевые слова")],
             [KeyboardButton(text="📂 Мои фильтры"), KeyboardButton(text="✨ Создать фильтр")],
             [KeyboardButton(text="📜 Избранные объявления")]
         ],
@@ -205,4 +205,120 @@ def get_region_filter_keyboard(filter_id: int, page: int = 0) -> InlineKeyboardM
 
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
+#############################################
 
+
+def get_admin_price_menu_keyboard() -> InlineKeyboardMarkup:
+    """Возвращает клавиатуру для меню цен админа."""
+    keyboard_buttons = [
+        [InlineKeyboardButton(text="📊 Показать все подписки", callback_data="show_all_prices")],
+        [InlineKeyboardButton(text="✏️ Редактировать цены", callback_data="edit_prices_start")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+
+def get_subscription_types_keyboard(subscription_types: list[dict]) -> InlineKeyboardMarkup:
+    keyboard_buttons = []
+    for sub_type in subscription_types:
+        keyboard_buttons.append([InlineKeyboardButton(text=sub_type['name'], callback_data=f"edit_sub_type:{sub_type['id']}")])
+    
+    keyboard_buttons.append([InlineKeyboardButton(text="↩️ Назад", callback_data="admin_prices_menu")])
+    return InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+
+def get_subscription_durations_keyboard(prices: list[dict], selected_type_name: str) -> InlineKeyboardMarkup:
+    keyboard_buttons = []
+    for price_item in prices:
+        display_price = f"{price_item['price']} тг"
+        keyboard_buttons.append([InlineKeyboardButton(text=f"{price_item['duration_days']} дней ({display_price})",
+                                                      callback_data=f"edit_price:{price_item['id']}")])
+    
+    keyboard_buttons.append([InlineKeyboardButton(text="↩️ Назад", callback_data="edit_prices_start")])
+    return InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+
+def get_confirmation_keyboard() -> InlineKeyboardMarkup:
+    keyboard_buttons = [
+        [InlineKeyboardButton(text="✅ Подтвердить", callback_data="confirm_price_change")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_price_change")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+
+####
+
+def get_available_subscription_types_keyboard(subscription_types: list[dict]) -> InlineKeyboardMarkup:
+    keyboard_buttons = []
+    for sub_type in subscription_types:
+        # Краткое описание для кнопки
+        button_text = f"{sub_type['name']} (лимит: {sub_type['word_limit']})"
+        keyboard_buttons.append([InlineKeyboardButton(text=button_text, callback_data=f"select_sub_type:{sub_type['id']}")])
+
+    return InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+
+def get_subscription_prices_keyboard(prices: list[dict], selected_type_id: int) -> InlineKeyboardMarkup:
+    keyboard_buttons = []
+    for price_item in prices:
+        display_price = f"{price_item['price']} тг"
+        button_text = f"{price_item['duration_days']} дней | {display_price}"
+        keyboard_buttons.append([InlineKeyboardButton(text=button_text, callback_data=f"select_price:{price_item['id']}")])
+
+    keyboard_buttons.append([InlineKeyboardButton(text="🔙 Назад", callback_data="back_to_select_sub_type")])
+    return InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+
+def get_purchase_confirmation_keyboard() -> InlineKeyboardMarkup:
+    """Возвращает клавиатуру для подтверждения покупки перед оплатой."""
+    keyboard_buttons = [
+        [InlineKeyboardButton(text="💳 Оплатить", callback_data="proceed_to_payment")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_purchase")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+
+def get_user_subscription_info_keyboard(has_active_subscription: bool = False, current_subscription_id: Optional[int] = None) -> InlineKeyboardMarkup:
+    buttons = []
+
+    buttons.append([InlineKeyboardButton(text="📊 Продлить подписку", callback_data=f"renew_subscription_{current_subscription_id}")])
+    buttons.append([InlineKeyboardButton(text="🔄 Сменить план", callback_data="change_subscription_plan")])
+
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+###################################
+
+
+def get_back_to_subscription_menu_keyboard() -> InlineKeyboardMarkup:
+    keyboard = [
+        [InlineKeyboardButton(text="🔙 Назад в меню подписки", callback_data="back_to_user_main_subscription_menu")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+def get_change_subscription_options_keyboard(
+    options: list[dict]
+) -> InlineKeyboardMarkup:
+    buttons = []
+    for opt in options:
+        buttons.append([InlineKeyboardButton(text=opt['text_display'], callback_data=opt['callback_data'])])
+
+    buttons.append([InlineKeyboardButton(text="🔙 Назад", callback_data="back_to_user_main_subscription_menu")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_change_purchase_confirmation_keyboard() -> InlineKeyboardMarkup:
+    keyboard = [
+        [InlineKeyboardButton(text="💳 Оплатить", callback_data="change_proceed_to_payment")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="change_cancel_purchase")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+
+def get_renewal_prices_keyboard(prices: list[dict]) -> InlineKeyboardMarkup:
+    buttons = []
+    for p in prices:
+        # Форматируем цену и длительность
+        price_text = f"{p['duration_days']} дней - {p['price']} тг"
+        buttons.append([InlineKeyboardButton(text=price_text, callback_data=f"select_renewal_price:{p['subscription_price_id']}")])
+    
+    buttons.append([InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_renewal")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+def get_renewal_confirmation_keyboard() -> InlineKeyboardMarkup:
+    buttons = [
+        [InlineKeyboardButton(text="💳 Оплатить", callback_data="proceed_to_renewal_payment")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_renewal")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)

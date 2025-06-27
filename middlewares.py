@@ -1,7 +1,7 @@
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.types import Message
 from aiogram.fsm.context import FSMContext
-from states import Registration
+from states import Registration, UserSubscription
 from db import is_user_approved
 from config import ADMIN_IDS
 
@@ -21,17 +21,17 @@ class UserCheckMiddleware(BaseMiddleware):
             Registration.last_name.state,
             Registration.phone.state,
             Registration.comment.state,
+            UserSubscription.waiting_for_payment_proof.state,
         }
 
         # Разрешённые команды (например, /start)
         allowed_texts = {"/start"}
 
-        # Если пользователь в процессе регистрации или использует /start — пускаем
-        if current_state in allowed_states or event.text.lower() in allowed_texts:
+        if current_state in allowed_states:
             return await handler(event, data)
-
-        # Проверка: одобрен ли пользователь
-        telegram_id = event.from_user.id
+        elif event.text and event.text.lower() in allowed_texts:
+            return await handler(event, data)
+        
         if is_user_approved(telegram_id):
             return await handler(event, data)
 

@@ -1,12 +1,12 @@
-import requests
+
 import asyncio
+import aiohttp
 from config import BASE_URL_LOTS, HEADERS, BATCH_SIZE, TARGET_LOTS_COUNT, PRIMARY_IMPORT_THRESHOLD, ID_CHECK_LIMIT, \
     BASE_URL_ANNOUNCEMENTS, TARGET_ANNOUNCEMENTS_COUNT, PAGES_TO_FETCH, REQUEST_DELAY_SECONDS, ENABLE_UPDATE_LOTS_LOGS, \
-    ENABLE_UPDATE_ANNOUNCEMENTS_LOGS, ENABLE_LOTS_SYNC, ENABLE_ANNOUNCEMENTS_SYNC
+    ENABLE_UPDATE_ANNOUNCEMENTS_LOGS, ENABLE_LOTS_SYNC, ENABLE_ANNOUNCEMENTS_SYNC, MAX_RETRIES, RETRY_DELAY
 from db import insert_lots, count_lots, get_recent_lot_ids, delete_oldest_lots, get_recent_announcement_ids, \
     delete_oldest_announcements, insert_announcements, count_announcements
-from filter import filter_new_lots, filter_new_announcements
-from html_region_parser import process_html_enrichment_lots, process_html_enrichment_announcements
+from html_parser import process_html_enrichment_lots, process_html_enrichment_announcements
 from logger import log
 
 
@@ -41,11 +41,28 @@ async def sync_lots_and_announcements(bot):
 
 #####################################
 
-async def fetch_lots(page):
+
+async def fetch_lots_async(page):
     params = {"limit": BATCH_SIZE, "page": page}
-    response = requests.get(BASE_URL_LOTS, headers=HEADERS, params=params)
-    response.raise_for_status()
-    return response.json().get("items", [])
+    url = BASE_URL_LOTS # Использовать BASE_URL_LOTS
+    for attempt in range(1, MAX_RETRIES + 1): # Добавить MAX_RETRIES и RETRY_DELAY
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, headers=HEADERS, params=params, timeout=10) as resp:
+                    resp.raise_for_status() # Это вызовет исключение для HTTP ошибок (4xx, 5xx)
+                    json_data = await resp.json() # Сначала ожидаем результат JSON
+                    return json_data.get("items", []) # Теперь вызываем .get() на полученном словаре
+        except asyncio.TimeoutError:
+            log(f"[FETCH_LOTS] Таймаут при запросе страницы {page} (попытка {attempt})", level="warning")
+        except aiohttp.ClientError as e: # Отлавливаем ошибки aiohttp, включая ConnectionError
+            log(f"[FETCH_LOTS] Ошибка клиента при запросе страницы {page}: {e} (попытка {attempt})", level="warning")
+        except Exception as e:
+            log(f"[FETCH_LOTS] Неожиданная ошибка при запросе страницы {page}: {e} (попытка {attempt})", level="error")
+
+        if attempt < MAX_RETRIES:
+            await asyncio.sleep(RETRY_DELAY * attempt) # Задержка между попытками
+    log(f"[FETCH_LOTS] Не удалось получить страницу {page} после {MAX_RETRIES} попыток", level="error")
+    return [] # Возвращаем пустой список, если все попытки неудачны
 
 
 async def collect_lots_pages(start_page, total_pages):
@@ -57,7 +74,7 @@ async def collect_lots_pages(start_page, total_pages):
             if ENABLE_UPDATE_LOTS_LOGS:
                 log(f"Загружаем страницу {page}...")
 
-            lots = await fetch_lots(page)
+            lots = await fetch_lots_async(page)
             if not lots:
                 if ENABLE_UPDATE_LOTS_LOGS:
                     log(f"Пустая страница {page}", level="warning")
@@ -136,11 +153,27 @@ async def update_lots(bot):
 
 #####################################
 
-async def fetch_announcements(page):
+async def fetch_announcements_async(page):
     params = {"limit": BATCH_SIZE, "page": page}
-    response = requests.get(BASE_URL_ANNOUNCEMENTS, headers=HEADERS, params=params)
-    response.raise_for_status()
-    return response.json().get("items", [])
+    url = BASE_URL_ANNOUNCEMENTS # Использовать BASE_URL_ANNOUNCEMENTS
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, headers=HEADERS, params=params, timeout=10) as resp:
+                    resp.raise_for_status()
+                    json_data = await resp.json() # Сначала ожидаем результат JSON
+                    return json_data.get("items", []) # Теперь вызываем .get() на полученном словаре
+        except asyncio.TimeoutError:
+            log(f"[FETCH_ANNOUNCEMENTS] Таймаут при запросе страницы {page} (попытка {attempt})", level="warning")
+        except aiohttp.ClientError as e:
+            log(f"[FETCH_ANNOUNCEMENTS] Ошибка клиента при запросе страницы {page}: {e} (попытка {attempt})", level="warning")
+        except Exception as e:
+            log(f"[FETCH_ANNOUNCEMENTS] Неожиданная ошибка при запросе страницы {page}: {e} (попытка {attempt})", level="error")
+
+        if attempt < MAX_RETRIES:
+            await asyncio.sleep(RETRY_DELAY * attempt)
+    log(f"[FETCH_ANNOUNCEMENTS] Не удалось получить страницу {page} после {MAX_RETRIES} попыток", level="error")
+    return []
 
 
 async def collect_announcements_pages(start_page, total_pages):
@@ -152,7 +185,7 @@ async def collect_announcements_pages(start_page, total_pages):
             if ENABLE_UPDATE_ANNOUNCEMENTS_LOGS:
                 log(f"Загружаем страницу {page} объявлений...")
 
-            items = await fetch_announcements(page)
+            items = await fetch_announcements_async(page)
             if not items:
                 if ENABLE_UPDATE_ANNOUNCEMENTS_LOGS:
                     log(f"Пустая страница {page}", level="warning")

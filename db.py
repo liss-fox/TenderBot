@@ -1,10 +1,10 @@
 import sqlite3
+import aiosqlite
 from collections import defaultdict
-from datetime import datetime
-import requests
+from datetime import datetime, timedelta
 import json
 
-from config import API_TOKEN
+from typing import Set, List, Dict, Any, Optional
 from logger import log
 
 
@@ -129,14 +129,84 @@ def init_db():
     """)
 
     cursor.execute("""
-        CREATE TABLE IF NOT EXISTS tender_regions (
+        CREATE TABLE IF NOT EXISTS tender_details (
             id INTEGER PRIMARY KEY,
             tender_id INTEGER NOT NULL,
             tender_type TEXT NOT NULL CHECK(tender_type IN ('lot', 'announcement')),
             region_info TEXT,
             region_code TEXT,
-            region_name TEXT
+            region_name TEXT,
+            signs TEXT
         )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS subscription_types (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT UNIQUE NOT NULL,                -- например: 'basic', 'premium'
+            name TEXT NOT NULL,                       -- человекочитаемое название
+            word_limit INTEGER NOT NULL,              -- лимит ключевых слов
+            description TEXT
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS subscription_prices (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            subscription_type_id INTEGER NOT NULL,
+            duration_days INTEGER NOT NULL,
+            price INTEGER NOT NULL,
+            is_active BOOLEAN DEFAULT 1,
+            FOREIGN KEY (subscription_type_id) REFERENCES subscription_types(id)
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS subscriptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            subscription_type_id INTEGER NOT NULL,
+            bought_price_amount REAL NOT NULL,
+            bought_duration_days INTEGER NOT NULL,
+            start_date DATETIME NOT NULL,
+            end_date DATETIME NOT NULL,
+            is_active BOOLEAN NOT NULL DEFAULT 1,
+            operation_type TEXT NOT NULL DEFAULT 'purchase',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (subscription_type_id) REFERENCES subscription_types(id),
+            FOREIGN KEY (user_id) REFERENCES users(id)
+        )
+    """)
+
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS pending_operations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            operation_type TEXT NOT NULL,
+            target_subscription_price_id INTEGER NOT NULL,
+            amount_to_pay REAL NOT NULL,
+            current_user_subscription_id INTEGER,
+            remaining_value REAL,
+            calculated_duration_days INTEGER,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(id),
+            FOREIGN KEY (target_subscription_price_id) REFERENCES subscription_prices(id)
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS user_notifications_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,                   -- Внутренний ID пользователя (FOREIGN KEY на users.id)
+        notification_type_code TEXT NOT NULL,       -- Код типа уведомления (например: 'keyword_limit_exceeded', 'sub_expiring_3d', 'trial_ended')
+        sent_at DATETIME DEFAULT CURRENT_TIMESTAMP, -- Дата и время отправки уведомления
+        status TEXT DEFAULT 'sent',                 -- Статус отправки ('sent', 'failed', 'skipped_cooldown', 'read') - опционально
+        message_hash TEXT,                          -- Хеш сообщения для предотвращения повтора одинаковых сообщений - опционально
+        FOREIGN KEY(user_id) REFERENCES users(id),
+        UNIQUE (user_id, notification_type_code, sent_at) -- Опционально, чтобы не было дубликатов для одного типа за один момент
+    )
     """)
 
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_categories_parent_id ON categories(parent_id);")
@@ -166,7 +236,7 @@ def init_db():
         "CREATE INDEX IF NOT EXISTS idx_announcements_name_ru ON announcements(name_ru);")  # для поиска по ключевым словам
     cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_filter_keyword_unique ON filter_keywords(filter_id, keyword);")
 
-    cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tender_regions_tender_id ON tender_regions(tender_id);")
+    cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tender_details_tender_id ON tender_details(tender_id);")
 
 
     cursor.execute("PRAGMA foreign_keys = ON")
@@ -181,8 +251,8 @@ def add_user(telegram_id, first_name, last_name, phone, comment):
     conn = sqlite3.connect("main.db")
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT OR REPLACE INTO users (telegram_id, first_name, last_name, phone, comment)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO users (telegram_id, first_name, last_name, phone, comment, is_approved)
+        VALUES (?, ?, ?, ?, ?, 1)
     """, (telegram_id, first_name, last_name, phone, comment))
     conn.commit()
     conn.close()
@@ -222,14 +292,14 @@ def get_all_users():
     conn.close()
     return result
 
-def get_user_by_telegram_id(telegram_id: int):
+def get_user_name_by_telegram_id(telegram_id: int):
     conn = sqlite3.connect("main.db")
     conn.row_factory = sqlite3.Row  # Для доступа по ключам
     cursor = conn.cursor()
     cursor.execute("SELECT first_name, last_name FROM users WHERE telegram_id = ?", (telegram_id,))
     user = cursor.fetchone()
     conn.close()
-    return user  ### косячная функция, берет только имя и фамилию, переписать
+    return user
 
 def get_user_by_db_id(user_id: int):
     conn = sqlite3.connect("main.db")
@@ -322,9 +392,21 @@ def save_filter_data_by_id(filter_id: int, data: dict):
 def delete_filter_by_id(filter_id: int):
     conn = sqlite3.connect("main.db")
     cursor = conn.cursor()
-    cursor.execute("DELETE FROM filters WHERE id = ?", (filter_id,))
-    conn.commit()
-    conn.close()
+    try:
+        clear_keywords_by_filter_id(filter_id) 
+
+        cursor.execute("DELETE FROM filters WHERE id = ?", (filter_id,))
+        deleted_filters_count = cursor.rowcount
+        log(f"Удален фильтр ID {filter_id}. Затронуто {deleted_filters_count} записей фильтров.")
+
+        conn.commit()
+
+    except Exception as e:
+        conn.rollback()
+        log(f"ОШИБКА при удалении фильтра ID {filter_id}: {e}", level="error")
+    finally:
+        if conn:
+            conn.close()
 
 
 def get_user_filters(user_id):
@@ -480,27 +562,35 @@ def delete_oldest_lots(count):
 
     deleted_count = 0
     if ids_to_delete:
+        placeholders = ','.join('?' for _ in ids_to_delete)
+
         # Удаляем из lots
         cursor.execute(f"""
             DELETE FROM lots
-            WHERE id IN ({','.join('?' for _ in ids_to_delete)})
+            WHERE id IN ({placeholders})
         """, ids_to_delete)
         deleted_count = cursor.rowcount
 
-        # Удаляем связанные записи из shown_lots
+        # Удаляем связанные записи
         cursor.execute(f"""
             DELETE FROM shown_lots
-            WHERE lot_id IN ({','.join('?' for _ in ids_to_delete)})
+            WHERE lot_id IN ({placeholders})
         """, ids_to_delete)
 
         cursor.execute(f"""
             DELETE FROM favorites
-            WHERE match_type = 'lot' AND match_id IN ({','.join('?' for _ in ids_to_delete)})
+            WHERE match_type = 'lot' AND match_id IN ({placeholders})
+        """, ids_to_delete)
+
+        cursor.execute(f"""
+            DELETE FROM tender_details
+            WHERE tender_id IN ({placeholders}) AND tender_type = 'lot'
         """, ids_to_delete)
 
     conn.commit()
     conn.close()
     return deleted_count
+
 
 
 def delete_oldest_announcements(count):
@@ -517,28 +607,35 @@ def delete_oldest_announcements(count):
 
     deleted_count = 0
     if ids_to_delete:
+        placeholders = ','.join('?' for _ in ids_to_delete)
+
         # Удаляем из announcements
         cursor.execute(f"""
             DELETE FROM announcements
-            WHERE announcement_id IN ({','.join('?' for _ in ids_to_delete)})
+            WHERE announcement_id IN ({placeholders})
         """, ids_to_delete)
         deleted_count = cursor.rowcount
 
-        # Удаляем связанные записи из shown_announcements
+        # Удаляем связанные записи
         cursor.execute(f"""
             DELETE FROM shown_announcements
-            WHERE announcement_id IN ({','.join('?' for _ in ids_to_delete)})
+            WHERE announcement_id IN ({placeholders})
         """, ids_to_delete)
 
-        # Удаляем связанные записи из favourites
         cursor.execute(f"""
             DELETE FROM favorites
-            WHERE match_type = 'announcement' AND match_id IN ({','.join('?' for _ in ids_to_delete)})
+            WHERE match_type = 'announcement' AND match_id IN ({placeholders})
+        """, ids_to_delete)
+
+        cursor.execute(f"""
+            DELETE FROM tender_details
+            WHERE tender_id IN ({placeholders}) AND tender_type = 'announcement'
         """, ids_to_delete)
 
     conn.commit()
     conn.close()
     return deleted_count
+
 
 ############################
 
@@ -580,17 +677,26 @@ def get_announcement_by_id(tender_id: int) -> dict | None:
 
 ############################
 
-def add_keyword_to_filter(filter_id: int, keyword: str):
+def add_keywords_to_filter_batch(filter_id: int, keywords: List[str]) -> bool:
+    if not keywords:
+        return True
+
     conn = sqlite3.connect("main.db")
     cursor = conn.cursor()
     try:
-        cursor.execute("INSERT INTO filter_keywords (filter_id, keyword) VALUES (?, ?)", (filter_id, keyword))
+        data_to_insert = [(filter_id, kw) for kw in keywords]
+        
+        cursor.executemany("INSERT OR IGNORE INTO filter_keywords (filter_id, keyword) VALUES (?, ?)", data_to_insert)
         conn.commit()
-    except sqlite3.IntegrityError:
-        # Если слово уже есть — просто пропускаем
-        pass
+        log(f"Массово добавлены/обновлены {len(keywords)} ключевых слов к фильтру {filter_id}.", level="info")
+        return True
+    except Exception as e:
+        log(f"ОШИБКА при массовом добавлении ключевых слов к фильтру {filter_id}: {e}", level="error")
+        conn.rollback()
+        return False
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
 def remove_keyword_from_filter(filter_id: int, keyword: str):
     conn = sqlite3.connect("main.db")
@@ -620,6 +726,80 @@ def get_all_filter_keywords_with_filter_ids():
         kw = keyword.strip().lower()
         keyword_map.setdefault(kw, []).append(filter_id)
     return keyword_map
+
+
+def get_user_unique_keyword_count(user_id: int) -> int:
+    conn = sqlite3.connect("main.db")
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    try:
+        query = """
+            SELECT DISTINCT fk.keyword
+            FROM filter_keywords fk
+            JOIN filters f ON fk.filter_id = f.id
+            WHERE f.user_id = ?
+        """
+        cursor.execute(query, (user_id,))
+        
+        unique_keywords = {row['keyword'].lower() for row in cursor.fetchall()}
+        
+        log(f"Для пользователя {user_id} найдено {len(unique_keywords)} уникальных ключевых слов.", level="debug")
+        return len(unique_keywords)
+    except Exception as e:
+        log(f"DB ERROR: Ошибка при подсчете уникальных ключевых слов для пользователя {user_id}: {e}", level="error")
+        return 0
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_user_unique_keywords_set(user_id: int) -> Set[str]:
+    conn = sqlite3.connect("main.db")
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    try:
+        query = """
+            SELECT DISTINCT fk.keyword
+            FROM filter_keywords fk
+            JOIN filters f ON fk.filter_id = f.id
+            WHERE f.user_id = ?
+        """
+        cursor.execute(query, (user_id,))
+        
+        unique_keywords = {row['keyword'].lower() for row in cursor.fetchall()}
+        return unique_keywords
+    except Exception as e:
+        log(f"DB ERROR: Ошибка при получении уникальных ключевых слов для пользователя {user_id}: {e}", level="error")
+        return set()
+    finally:
+        if conn:
+            conn.close()
+
+
+async def get_all_raw_filter_keywords_with_user_ids() -> List[Dict[str, Any]]:
+    conn = sqlite3.connect("main.db")
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    try:
+        query = """
+            SELECT
+                fk.keyword,
+                fk.filter_id,
+                f.user_id AS user_telegram_id
+            FROM filter_keywords fk
+            JOIN filters f ON fk.filter_id = f.id;
+        """
+        cursor.execute(query)
+        return [dict(row) for row in cursor.fetchall()]
+    except Exception as e:
+        log(f"DB ERROR: Ошибка при получении всех сырых ключевых слов с user_id: {e}", level="error")
+        return []
+    finally:
+        if conn:
+            conn.close()
+
+
+
 
 def get_user_id_by_filter_id(filter_id: int):
     conn = sqlite3.connect("main.db")
@@ -800,7 +980,7 @@ def get_user_favorites(user_id: int) -> list[dict]:
 
 ############################
 
-def save_tender_regions(items: list[dict], tender_type: str):
+def save_tender_enrichment(items: list[dict], tender_type: str):
     if tender_type not in ("lot", "announcement"):
         raise ValueError(f"Некорректный тип tender_type: {tender_type}")
 
@@ -810,26 +990,28 @@ def save_tender_regions(items: list[dict], tender_type: str):
     for item in items:
         try:
             cursor.execute("""
-                INSERT INTO tender_regions (tender_id, tender_type, region_code, region_name, region_info)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO tender_details (tender_id, tender_type, region_code, region_name, region_info, signs)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(tender_id) DO UPDATE SET
                     region_code = excluded.region_code,
                     region_name = excluded.region_name,
                     region_info = excluded.region_info,
-                    tender_type = excluded.tender_type
+                    tender_type = excluded.tender_type,
+                    signs = excluded.signs
             """, (
                 item["id"],
                 tender_type,
                 item.get("region_code", ""),
                 item.get("region_name", ""),
-                item.get("region_info", "")
+                item.get("region_info", ""),
+                item.get("signs", "")
             ))
         except Exception as e:
-            log(f"[DB] Ошибка при вставке/обновлении региона для ID={item['id']}: {e}")
+            log(f"[DB] Ошибка при вставке/обновлении enrichment для ID={item['id']}: {e}")
 
     conn.commit()
     conn.close()
-    log(f"[DB] Успешно записано {len(items)} записей в tender_regions.")
+    log(f"[DB] Успешно записано {len(items)} записей в tender_details.")
 
 
 async def add_filter_region(filter_id: int, region_code: str) -> bool:
@@ -876,7 +1058,7 @@ def get_lot_regions(lot_id: int) -> list[str]:
 
     cursor.execute("""
         SELECT region_code
-        FROM tender_regions
+        FROM tender_details
         WHERE tender_id = ? AND tender_type = 'lot'
     """, (lot_id,))
 
@@ -919,3 +1101,172 @@ def get_regions_for_filter(filter_id: int) -> list[str]:
     conn.close()
 
     return [row[0] for row in rows]
+
+
+################################
+
+
+def get_tender_additional_details(tender_id: int, tender_type: str):
+    conn = sqlite3.connect("main.db")
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    try:
+        query = """
+            SELECT region_name, signs
+            FROM tender_details
+            WHERE tender_id = ? AND tender_type = ?
+            LIMIT 1
+        """
+        cursor.execute(query, (tender_id, tender_type))
+        row = cursor.fetchone()
+
+        if row:
+            return dict(row)
+        else:
+            log(f"DB: Дополнительные детали не найдены для tender_id={tender_id}, tender_type='{tender_type}'", level="debug")
+            return None
+    except Exception as e:
+        log(f"DB ERROR in get_tender_additional_details for tender_id={tender_id}, tender_type='{tender_type}': {e}", level="error")
+        return None
+
+
+async def get_internal_user_id_from_telegram_id_db(telegram_id: int) -> Optional[int]:
+    try:
+        async with aiosqlite.connect("main.db") as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("SELECT id FROM users WHERE telegram_id = ?", (telegram_id,)) as cursor:
+                row = await cursor.fetchone()
+                return row["id"] if row else None
+    except Exception as e:
+        log(f"DB_SUBS: Error getting internal user ID for {telegram_id}: {e}", level="error")
+        return None
+
+
+def get_all_subscriptions_data():
+    conn = sqlite3.connect("main.db")
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT
+                st.name AS subscription_name,
+                st.description AS subscription_description,
+                st.word_limit,
+                sp.duration_days,
+                sp.price,
+                sp.is_active AS price_is_active
+            FROM
+                subscription_types st
+            JOIN
+                subscription_prices sp ON st.id = sp.subscription_type_id
+            ORDER BY
+                st.id, sp.duration_days;
+        """)
+        subscriptions_data = cursor.fetchall()
+        return subscriptions_data
+    finally:
+        conn.close()
+
+
+def get_subscription_types_for_admin():
+    conn = sqlite3.connect("main.db")
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT id, code, name FROM subscription_types ORDER BY id;")
+        return cursor.fetchall()
+    finally:
+        conn.close()
+
+def get_prices_for_subscription_type(subscription_type_id: int):
+    conn = sqlite3.connect("main.db")
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT
+                id,
+                duration_days,
+                price,
+                is_active
+            FROM
+                subscription_prices
+            WHERE
+                subscription_type_id = ?
+            ORDER BY
+                duration_days;
+        """, (subscription_type_id,))
+        return cursor.fetchall()
+    finally:
+        conn.close()
+
+def update_subscription_price(price_id: int, new_price: int):
+    conn = sqlite3.connect("main.db")
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            UPDATE subscription_prices
+            SET price = ?
+            WHERE id = ?;
+        """, (new_price, price_id))
+        conn.commit()
+        return True
+    except sqlite3.Error as e:
+        print(f"Ошибка при обновлении цены: {e}")
+        return False
+    finally:
+        conn.close()
+
+###
+
+
+
+
+
+def get_active_user_subscription_end_date(user_id: int):
+    conn = sqlite3.connect("main.db")
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT end_date
+            FROM subscriptions
+            WHERE user_id = ? AND is_active = 1 AND end_date > CURRENT_TIMESTAMP
+            ORDER BY end_date DESC
+            LIMIT 1;
+        """, (user_id,))
+        result = cursor.fetchone()
+        if result:
+            return datetime.fromisoformat(result['end_date'])
+        return None
+    finally:
+        conn.close()
+
+
+
+
+def get_full_user_info_by_telegram_id(telegram_id: int):
+    conn = sqlite3.connect("main.db")
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT id, first_name, last_name
+        FROM users
+        WHERE telegram_id = ?;
+    """, (telegram_id,))
+    user_info = cursor.fetchone()
+    conn.close()
+    return user_info
+
+def get_user_info_by_internal_id(internal_id: int):
+    conn = sqlite3.connect("main.db")
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT id, first_name, last_name, telegram_id
+        FROM users
+        WHERE id = ?;
+    """, (internal_id,))
+    user = cursor.fetchone()
+    conn.close()
+    return user
