@@ -207,7 +207,7 @@ async def show_admin_price_menu(update: Message | CallbackQuery, state: FSMConte
 @admin_router.callback_query(F.data == "show_all_prices")
 async def show_all_subscriptions_for_admin_callback(callback: CallbackQuery):
     await callback.answer()
-    subscriptions_data = get_all_subscriptions_data()
+    subscriptions_data = await get_all_subscriptions_data()
 
     if not subscriptions_data:
         await callback.message.answer("В базе данных пока нет информации о подписках.")
@@ -437,7 +437,7 @@ async def handle_activate_operation(callback: CallbackQuery, bot: Bot):
         await callback.message.answer(f"⚠️ Ожидающая операция '{operation_type}' для пользователя {internal_user_id} не найдена или уже обработана.")
         return
 
-    user_db_info = get_user_info_by_internal_id(internal_user_id)
+    user_db_info = await get_user_info_by_internal_id(internal_user_id)
     if not user_db_info:
         log(f"ERROR: User not found in DB for internal_user_id: {internal_user_id}", level="error")
         await callback.message.answer(f"⚠️ Пользователь с ID {internal_user_id} не найден в базе данных.")
@@ -598,7 +598,7 @@ async def handle_decline_operation(callback: CallbackQuery, bot: Bot):
         await callback.message.answer("Ошибка: не удалось распознать данные для отклонения.")
         return
 
-    user_db_info = get_user_info_by_internal_id(internal_user_id)
+    user_db_info = await get_user_info_by_internal_id(internal_user_id)
     user_telegram_id = None
     if user_db_info:
         user_telegram_id = user_db_info['telegram_id']

@@ -44,7 +44,14 @@ async def get_last_notification_time(conn: aiosqlite.Connection, user_id: int, n
     """, (user_id, notification_type_code))
     result = await cursor.fetchone()
     if result and result['sent_at']:
-        return datetime.fromisoformat(result['sent_at'])
+        try:
+            return datetime.fromisoformat(result['sent_at'])
+        except ValueError:
+            try:
+                return datetime.strptime(result['sent_at'], '%Y-%m-%d %H:%M:%S')
+            except ValueError:
+                log(f"DB ERROR: Неизвестный формат даты/времени '{result['sent_at']}' для user_id {user_id}, type {notification_type_code}", level="error")
+                return None
     return None
 
 @with_db_connection
@@ -52,10 +59,12 @@ async def log_notification_sent(conn: aiosqlite.Connection, user_id: int, notifi
     """
     Записывает в лог, что уведомление определенного типа было отправлено пользователю.
     Использует внутренний user_id.
+    Время записывается в ISO-формате для корректного чтения.
     """
     cursor = await conn.cursor()
+    current_time_iso = datetime.now().isoformat()
     await cursor.execute("""
         INSERT INTO user_notifications_log (user_id, notification_type_code, sent_at)
-        VALUES (?, ?, CURRENT_TIMESTAMP)
-    """, (user_id, notification_type_code))
-    log(f"DB: Уведомление типа '{notification_type_code}' залогировано для внутреннего user_id: {user_id}", level="debug")
+        VALUES (?, ?, ?)
+    """, (user_id, notification_type_code, current_time_iso))
+    log(f"DB: Уведомление типа '{notification_type_code}' залогировано для внутреннего user_id: {user_id}, время: {current_time_iso}", level="debug")

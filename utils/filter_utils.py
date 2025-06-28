@@ -1,8 +1,11 @@
-from typing import Dict, Any, List, Tuple
+import os
+from typing import Set, List, Dict, Any, Optional, Tuple
 from logger import log
+from db import get_internal_user_id_from_telegram_id_db
+from config import ADMIN_IDS
 
 
-def build_active_and_limited_keywords_map(
+async def build_active_and_limited_keywords_map(
     raw_keywords_data: List[Dict[str, Any]], 
     active_subs_data: List[Dict[str, Any]]
 ) -> Tuple[Dict[str, List[int]], Dict[int, Dict[str, Any]]]: # Возвращает два значения
@@ -12,10 +15,19 @@ def build_active_and_limited_keywords_map(
     
     user_limits: Dict[int, int] = {sub['telegram_id']: sub['word_limit'] for sub in active_subs_data}
     log(f"DEBUG (build_map): User limits by Telegram ID: {user_limits}", level="debug")
-
     user_internal_ids_map: Dict[int, int] = {sub['telegram_id']: sub['internal_user_id'] for sub in active_subs_data}
     log(f"DEBUG (build_map): User internal IDs map: {user_internal_ids_map}", level="debug")
 
+    # --- IGNORE ADMIN LOGIC  ---
+    for admin_telegram_id in ADMIN_IDS:
+        admin_internal_user_id = await get_internal_user_id_from_telegram_id_db(admin_telegram_id)
+        if admin_internal_user_id:
+            user_limits[admin_telegram_id] = 9999
+            user_internal_ids_map[admin_telegram_id] = admin_internal_user_id
+            log(f"INFO (build_map): Admin {admin_telegram_id} added with word_limit 9999.", level="info")
+        else:
+            log(f"WARNING (build_map): Admin {admin_telegram_id} not found in 'users' table, skipping.", level="warning")
+    # --- IGNORE ADMIN LOGIC ---
 
     user_keywords_by_filter: Dict[int, Dict[str, List[int]]] = {}
     for row in raw_keywords_data:
@@ -51,14 +63,14 @@ def build_active_and_limited_keywords_map(
                     
                     words_included_for_user_count += 1
             else:
-                # ЛИМИТ ПРЕВЫШЕН: Отмечаем пользователя для уведомления
-                # Добавляем пользователя в список для уведомления только один раз
-                if telegram_id not in users_to_notify:
-                    log(f"DEBUG (build_map): Keyword '{keyword_str}' for Telegram ID {telegram_id} skipped (limit {word_limit} exceeded). Marking user for notification.", level="debug")
-                    users_to_notify[telegram_id] = {
-                        'internal_user_id': user_internal_ids_map.get(telegram_id), # Получаем internal_user_id
-                        'word_limit': word_limit
-                    }
+                if telegram_id not in ADMIN_IDS:
+                    if telegram_id not in users_to_notify:
+                        log(f"DEBUG (build_map): Keyword '{keyword_str}' for Telegram ID {telegram_id} skipped (limit {word_limit} exceeded). Marking user for notification.", level="debug")
+                        users_to_notify[telegram_id] = {
+                            'internal_user_id': user_internal_ids_map.get(telegram_id),
+                            'word_limit': word_limit
+                        }
+
 
     log(f"DEBUG (build_map): Final active_keyword_map: {active_keyword_map}", level="debug")
     log(f"DEBUG (build_map): Users marked for notification: {users_to_notify}", level="debug")

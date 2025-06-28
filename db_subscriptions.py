@@ -73,14 +73,34 @@ async def get_user_subscription_info(conn: aiosqlite.Connection, telegram_id: in
 
 
 @with_db_connection
-async def get_available_subscription_types_for_user(conn: aiosqlite.Connection) -> List[Dict]:
+async def get_available_subscription_types_for_user(conn: aiosqlite.Connection, include_trial: bool = False) -> List[Dict]:
     cursor = await conn.cursor()
+    all_types = []
+
+    if include_trial:
+        await cursor.execute("""
+            SELECT
+                id,
+                name,
+                description,
+                word_limit,
+                code
+            FROM
+                subscription_types
+            WHERE
+                id = 1 AND code = 'trial'; -- Убедитесь, что ID пробной подписки действительно 1
+        """)
+        trial_type_row = await cursor.fetchone()
+        if trial_type_row:
+            all_types.append(dict(trial_type_row))
+
     await cursor.execute("""
         SELECT
             id,
             name,
             description,
-            word_limit
+            word_limit,
+            code
         FROM
             subscription_types
         WHERE
@@ -88,8 +108,10 @@ async def get_available_subscription_types_for_user(conn: aiosqlite.Connection) 
         ORDER BY
             word_limit;
     """)
-    return await cursor.fetchall()
+    paid_types_rows = await cursor.fetchall()
+    all_types.extend([dict(row) for row in paid_types_rows])
 
+    return all_types
 
 @with_db_connection
 async def get_prices_for_subscription_type_user(conn: aiosqlite.Connection, subscription_type_id: int) -> List[Dict]:
@@ -152,7 +174,7 @@ async def add_user_subscription(
     subscription_price_id: int,
     operation_type: str = 'purchase',
     start_date: Optional[datetime] = None,
-    effective_duration_days: Optional[int] = None # <-- НОВЫЙ ОПЦИОНАЛЬНЫЙ ПАРАМЕТР
+    effective_duration_days: Optional[int] = None
 ) -> Optional[int]:
     cursor = await conn.cursor()
     log(f"Попытка добавить подписку для user_id: {user_id} с price_id: {subscription_price_id}, тип: {operation_type}, эффективная длительность: {effective_duration_days}", level="debug")
@@ -176,6 +198,13 @@ async def add_user_subscription(
     
     end_date = start_date + timedelta(days=final_duration_days) # <-- ИСПОЛЬЗУЕМ final_duration_days
     is_active_flag = 1 
+
+    await cursor.execute("""
+        UPDATE subscriptions
+        SET is_active = 0, updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = ? AND is_active = 1;
+    """, (user_id,))
+    log(f"Все предыдущие активные подписки для user_id: {user_id} деактивированы.", level="debug")
 
     await cursor.execute("""
         INSERT INTO subscriptions 
@@ -210,7 +239,12 @@ async def get_internal_user_id_from_telegram_id_db(conn: aiosqlite.Connection, t
 async def get_active_user_subscription(conn: aiosqlite.Connection, user_id: int) -> Optional[Dict]:
     cursor = await conn.cursor()
     query = """
-        SELECT s.*, st.code AS subscription_code, st.name AS subscription_name
+        SELECT
+            s.*,
+            st.code AS subscription_code,
+            st.name AS subscription_name,
+            st.description AS subscription_description,
+            st.word_limit
         FROM subscriptions s
         JOIN subscription_types st ON s.subscription_type_id = st.id
         WHERE s.user_id = ? AND s.is_active = 1

@@ -270,7 +270,7 @@ async def check_and_format_subscription_limit_message(
     log(f"[SUB_CHANGE_UTIL] Новый лимит слов по подписке (type_id={new_subscription_type_id}): {new_word_limit}", level="debug")
 
     # 2. Получаем текущее количество уникальных слов пользователя
-    current_unique_keywords_set = get_user_unique_keywords_set(user_telegram_id)
+    current_unique_keywords_set = await get_user_unique_keywords_set(user_telegram_id)
     current_unique_keywords_count = len(current_unique_keywords_set)
     log(f"[SUB_CHANGE_UTIL] Текущее количество уникальных слов пользователя: {current_unique_keywords_count}", level="debug")
 

@@ -12,9 +12,14 @@ from db_subscriptions import (
     delete_pending_operation,
     get_pending_operation,
     get_subscription_price_info,
-    get_subscription_type_info
+    get_subscription_type_info,
+    add_user_subscription
 )
-from db import get_full_user_info_by_telegram_id
+from db import (
+    get_full_user_info_by_telegram_id,
+    has_user_used_trial_subscription,
+    get_all_subscriptions_data
+)
 from keyboards import (
     get_available_subscription_types_keyboard,
     get_subscription_prices_keyboard,
@@ -28,7 +33,11 @@ from logger import log
 buy_subscription_router = Router()
 
 
-# Функция теперь должна принимать update: Message | CallbackQuery
+@buy_subscription_router.callback_query(F.data == "buy_paid_subscription")
+async def handle_buy_paid_subscription(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await start_buy_subscription(callback, state) # Передаем callback, чтобы сохранить контекст
+
 async def start_buy_subscription(update: Message | CallbackQuery, state: FSMContext):
     if isinstance(update, CallbackQuery):
         await update.answer()
@@ -40,8 +49,8 @@ async def start_buy_subscription(update: Message | CallbackQuery, state: FSMCont
     else:
         message = update
     
-    telegram_user_id = message.from_user.id
-    user_info = get_full_user_info_by_telegram_id(telegram_user_id)
+    telegram_user_id = update.from_user.id
+    user_info = await get_full_user_info_by_telegram_id(telegram_user_id)
     if not user_info:
         log(f"ERROR: No user info found for telegram_user_id: {telegram_user_id} when starting buy subscription.", level="error")
         await message.answer("Произошла внутренняя ошибка. Пожалуйста, попробуйте позже.", reply_markup=get_back_to_subscription_menu_keyboard())
@@ -50,7 +59,10 @@ async def start_buy_subscription(update: Message | CallbackQuery, state: FSMCont
     internal_user_id = user_info['id']
     await state.update_data(internal_user_id=internal_user_id)
 
-    types = await get_available_subscription_types_for_user()
+    has_used_trial = await has_user_used_trial_subscription(internal_user_id)
+    show_trial_option = not has_used_trial
+
+    types = await get_available_subscription_types_for_user(show_trial_option)
 
     if not types:
         await message.answer(
@@ -73,6 +85,10 @@ async def start_buy_subscription(update: Message | CallbackQuery, state: FSMCont
 async def select_subscription_type(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     subscription_type_id = int(callback.data.split(":")[1])
+
+    if subscription_type_id == 1:
+        await activate_trial_subscription(callback, state)
+        return
 
     prices = await get_prices_for_subscription_type_user(subscription_type_id)
     if not prices:
@@ -107,9 +123,21 @@ async def select_subscription_type(callback: CallbackQuery, state: FSMContext):
 
 @buy_subscription_router.callback_query(UserSubscription.choosing_duration_and_price, F.data == "back_to_select_sub_type")
 async def back_from_duration_selection(callback: CallbackQuery, state: FSMContext):
-    await callback.answer() # Всегда отвечай на колбэк
+    await callback.answer()
+    
+    data = await state.get_data()
+    internal_user_id = data.get('internal_user_id')
 
-    types = await get_available_subscription_types_for_user() 
+    if not internal_user_id:
+        log(f"ERROR: internal_user_id not found in state when returning from duration selection, Telegram ID: {callback.from_user.id}", level="error")
+        await callback.message.edit_text("Произошла ошибка. Пожалуйста, попробуйте снова.", reply_markup=get_back_to_subscription_menu_keyboard())
+        await state.clear()
+        return
+
+    has_used_trial = await has_user_used_trial_subscription(internal_user_id)
+    show_trial_option = not has_used_trial
+    
+    types = await get_available_subscription_types_for_user(include_trial=show_trial_option) 
 
     if not types:
         await callback.message.edit_text(
@@ -183,11 +211,21 @@ async def send_payment_instructions(callback: CallbackQuery, state: FSMContext):
         await state.clear()
         return
     
+    price_details = await get_subscription_price_details(selected_price_id)
+    if not price_details:
+        log(f"ERROR: Could not find price details for selected_price_id: {selected_price_id}. User: {callback.from_user.id}", level="error")
+        await callback.message.edit_text("Ошибка: Не удалось получить данные о выбранной подписке. Попробуйте начать сначала.", reply_markup=get_back_to_subscription_menu_keyboard())
+        await state.clear()
+        return
+
+    calculated_duration_days = price_details['duration_days']
+
     await save_pending_operation(
         user_id=internal_user_id,
         operation_type='purchase',
         target_subscription_price_id=selected_price_id,
         amount_to_pay=float(selected_price),
+        calculated_duration_days=calculated_duration_days,
         current_user_subscription_id=None,
         remaining_value=None
     )
@@ -281,3 +319,56 @@ async def handle_payment_proof(message: Message, state: FSMContext, bot: Bot):
 
     await message.answer("✅ Ваш чек отправлен на проверку администратору. Ожидайте подтверждения!")
     await state.clear()
+
+
+async def activate_trial_subscription(callback: CallbackQuery, state: FSMContext):
+    await callback.answer("Активация пробной подписки...", show_alert=False)
+    
+    data = await state.get_data()
+    internal_user_id = data.get('internal_user_id')
+
+    if not internal_user_id:
+        log(f"ERROR: internal_user_id не найден в state для активации пробной подписки, Telegram ID: {callback.from_user.id}", level="error")
+        await callback.message.edit_text("Произошла ошибка при получении данных пользователя. Пожалуйста, попробуйте снова.", reply_markup=get_back_to_subscription_menu_keyboard())
+        await state.clear()
+        return
+    
+    # Повторная проверка на всякий случай
+    if await has_user_used_trial_subscription(internal_user_id):
+        log(f"WARNING: Пользователь {internal_user_id} пытался повторно активировать пробную подписку.", level="warning")
+        await callback.message.edit_text(
+            "Вы уже использовали пробную подписку. Пожалуйста, выберите другую опцию.",
+            reply_markup=get_back_to_subscription_menu_keyboard()
+        )
+        await state.clear()
+        return
+    
+    all_subscription_prices = await get_all_subscriptions_data()
+    trial_price_details = next(
+        (p for p in all_subscription_prices if p['subscription_type_id'] == 1 and p['price'] == 0),
+        None
+    )
+
+    if not trial_price_details:
+        log(f"ERROR: Активные данные для пробной подписки (type_id=1, price=0) не найдены в БД. Убедитесь, что есть запись 'trial' с ценой 0.", level="error")
+        await callback.message.edit_text("Произошла ошибка: не найдены данные пробной подписки. Пожалуйста, свяжитесь с поддержкой.", reply_markup=get_back_to_subscription_menu_keyboard())
+        await state.clear()
+        return
+
+    # Активируем пробную подписку
+    success = await add_user_subscription(
+        user_id=internal_user_id,
+        subscription_price_id=trial_price_details['subscription_price_id'], # Передаем ID цены пробной подписки
+        operation_type='trial', # Тип операции "trial"
+        effective_duration_days=trial_price_details['duration_days'] # Передаем длительность из найденной записи
+    )
+
+    if success:
+        await callback.message.edit_text(
+            f"🎉 Поздравляем! Ваша пробная подписка на {trial_price_details['duration_days']} дней успешно активирована.\n"
+            f"Начните использовать бот и наслаждайтесь всеми возможностями!"
+        )
+        await state.clear() # Очищаем состояние
+    else:
+        await callback.message.edit_text("Произошла ошибка при активации пробной подписки. Пожалуйста, попробуйте позже.", reply_markup=get_back_to_subscription_menu_keyboard())
+        await state.clear()

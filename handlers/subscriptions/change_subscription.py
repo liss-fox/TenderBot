@@ -26,6 +26,7 @@ from utils.subscription_utils import (
     calculate_remaining_value_of_current_subscription,
     activate_subscription_change_for_user
 )
+from handlers.subscriptions.subscription_menu import inform_trial_user_about_upgrade
 from notifications import notify_admin_about_payment_proof
 from logger import log
 from states import UserSubscription
@@ -41,6 +42,11 @@ async def change_subscription_plan_handler(callback_query: CallbackQuery, state:
     current_subscription = await get_active_user_subscription(internal_user_id)
     if not current_subscription:
         await callback_query.message.answer("У вас нет активной подписки для смены плана.")
+        return
+
+    if current_subscription.get('subscription_type_id') == 1:
+        log(f"INFO: Пользователь {user_telegram_id} на пробной подписке пытается сменить план. Перенаправляем на апгрейд.", level="info")
+        await inform_trial_user_about_upgrade(callback_query, state)
         return
 
     value_of_remaining_subscription = calculate_remaining_value_of_current_subscription(current_subscription)

@@ -46,6 +46,15 @@ async def renew_subscription_handler(callback: CallbackQuery, state: FSMContext)
         current_subscription_type_id=current_subscription['subscription_type_id']
     )
 
+    if current_subscription.get('subscription_type_id') == 1:
+        log(f"INFO: Пользователь {user_telegram_id} попытался продлить пробную подписку.", level="info")
+        await callback.message.answer(
+            "Пробная подписка не подлежит продлению. "
+            "Пожалуйста, выберите другой план, чтобы продолжить использование."
+        )
+        await state.clear()
+        return
+
     prices = await get_subscription_prices_by_type(current_subscription['subscription_type_id'])
 
     if not prices:
@@ -95,7 +104,7 @@ async def select_renewal_price_handler(callback: CallbackQuery, state: FSMContex
 
     type_info = await get_subscription_type_info(current_subscription_type_id)
     
-    user_info = get_full_user_info_by_telegram_id(user_telegram_id)
+    user_info = await get_full_user_info_by_telegram_id(user_telegram_id)
     if not user_info:
         log(f"ERROR: No user info found for telegram_user_id: {user_telegram_id}", level="error")
         await callback.answer("Произошла внутренняя ошибка. Попробуйте снова.", show_alert=True)
@@ -163,7 +172,7 @@ async def proceed_to_renewal_payment_handler(callback: CallbackQuery, state: FSM
         await callback.message.edit_text(
             payment_instructions,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_payment")]
+                [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_renewal")]
             ]),
             parse_mode="Markdown"
         )
@@ -173,7 +182,7 @@ async def proceed_to_renewal_payment_handler(callback: CallbackQuery, state: FSM
         await callback.message.answer(
             payment_instructions,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_payment")]
+                [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_renewal")]
             ]),
             parse_mode="Markdown"
         )

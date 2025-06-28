@@ -270,12 +270,17 @@ def get_purchase_confirmation_keyboard() -> InlineKeyboardMarkup:
     ]
     return InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
 
-def get_user_subscription_info_keyboard(has_active_subscription: bool = False, current_subscription_id: Optional[int] = None) -> InlineKeyboardMarkup:
+def get_user_subscription_info_keyboard(
+    has_active_subscription: bool = False, 
+    current_subscription_id: Optional[int] = None,
+    current_subscription_type_id: Optional[int] = None 
+) -> InlineKeyboardMarkup:
     buttons = []
 
-    buttons.append([InlineKeyboardButton(text="📊 Продлить подписку", callback_data=f"renew_subscription_{current_subscription_id}")])
-    buttons.append([InlineKeyboardButton(text="🔄 Сменить план", callback_data="change_subscription_plan")])
+    if current_subscription_type_id is not None and current_subscription_type_id != 1:
+        buttons.append([InlineKeyboardButton(text="📊 Продлить подписку", callback_data=f"renew_subscription_{current_subscription_id}")])
 
+    buttons.append([InlineKeyboardButton(text="🔄 Сменить план", callback_data="change_subscription_plan")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 ###################################
@@ -322,3 +327,9 @@ def get_renewal_confirmation_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_renewal")]
     ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+def get_trial_upgrade_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💰 Приобрести платную подписку", callback_data="buy_paid_subscription")],
+        [get_back_to_subscription_menu_keyboard().inline_keyboard[0][0]]
+    ])

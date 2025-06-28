@@ -367,15 +367,15 @@ def get_filter_by_id(filter_id: int) -> dict | None:
 
     return dict(row) if row else None
 
-def get_all_keyword_by_filter_id(filter_id: int) -> list[str]:
-    conn = sqlite3.connect("main.db")
-    conn.row_factory = lambda cursor, row: row[0]  # Возвращаем только первое поле — keyword
-    cursor = conn.cursor()
-
-    cursor.execute("SELECT keyword FROM filter_keywords WHERE filter_id = ?", (filter_id,))
-    keywords = cursor.fetchall()
-    conn.close()
-    return keywords  # список строк
+async def get_all_keyword_by_filter_id(filter_id: int) -> List[str]:
+    try:
+        async with aiosqlite.connect("main.db") as db:
+            async with db.execute("SELECT keyword FROM filter_keywords WHERE filter_id = ?", (filter_id,)) as cursor:
+                rows = await cursor.fetchall()
+                return [row[0] for row in rows]
+    except aiosqlite.Error as e:
+        log(f"DB ERROR: Ошибка при получении всех ключевых слов для фильтра {filter_id}: {e}", level="error")
+        return []
 
 def save_filter_data_by_id(filter_id: int, data: dict):
     conn = sqlite3.connect("main.db")
@@ -677,26 +677,19 @@ def get_announcement_by_id(tender_id: int) -> dict | None:
 
 ############################
 
-def add_keywords_to_filter_batch(filter_id: int, keywords: List[str]) -> bool:
+async def add_keywords_to_filter_batch(filter_id: int, keywords: List[str]) -> bool:
     if not keywords:
         return True
-
-    conn = sqlite3.connect("main.db")
-    cursor = conn.cursor()
     try:
-        data_to_insert = [(filter_id, kw) for kw in keywords]
-        
-        cursor.executemany("INSERT OR IGNORE INTO filter_keywords (filter_id, keyword) VALUES (?, ?)", data_to_insert)
-        conn.commit()
-        log(f"Массово добавлены/обновлены {len(keywords)} ключевых слов к фильтру {filter_id}.", level="info")
-        return True
-    except Exception as e:
+        async with aiosqlite.connect("main.db") as db:
+            data_to_insert = [(filter_id, kw) for kw in keywords]
+            await db.executemany("INSERT OR IGNORE INTO filter_keywords (filter_id, keyword) VALUES (?, ?)", data_to_insert)
+            await db.commit()
+            log(f"Массово добавлены/обновлены {len(keywords)} ключевых слов к фильтру {filter_id}.", level="info")
+            return True
+    except aiosqlite.Error as e:
         log(f"ОШИБКА при массовом добавлении ключевых слов к фильтру {filter_id}: {e}", level="error")
-        conn.rollback()
         return False
-    finally:
-        if conn:
-            conn.close()
 
 def remove_keyword_from_filter(filter_id: int, keyword: str):
     conn = sqlite3.connect("main.db")
@@ -753,27 +746,21 @@ def get_user_unique_keyword_count(user_id: int) -> int:
             conn.close()
 
 
-def get_user_unique_keywords_set(user_id: int) -> Set[str]:
-    conn = sqlite3.connect("main.db")
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
+async def get_user_unique_keywords_set(user_id: int) -> Set[str]:
     try:
-        query = """
-            SELECT DISTINCT fk.keyword
-            FROM filter_keywords fk
-            JOIN filters f ON fk.filter_id = f.id
-            WHERE f.user_id = ?
-        """
-        cursor.execute(query, (user_id,))
-        
-        unique_keywords = {row['keyword'].lower() for row in cursor.fetchall()}
-        return unique_keywords
-    except Exception as e:
+        async with aiosqlite.connect("main.db") as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("""
+                SELECT DISTINCT fk.keyword
+                FROM filter_keywords fk
+                JOIN filters f ON fk.filter_id = f.id
+                WHERE f.user_id = ?
+            """, (user_id,)) as cursor:
+                unique_keywords = {row['keyword'].lower() for row in await cursor.fetchall()}
+                return unique_keywords
+    except aiosqlite.Error as e:
         log(f"DB ERROR: Ошибка при получении уникальных ключевых слов для пользователя {user_id}: {e}", level="error")
         return set()
-    finally:
-        if conn:
-            conn.close()
 
 
 async def get_all_raw_filter_keywords_with_user_ids() -> List[Dict[str, Any]]:
@@ -1142,30 +1129,36 @@ async def get_internal_user_id_from_telegram_id_db(telegram_id: int) -> Optional
         return None
 
 
-def get_all_subscriptions_data():
-    conn = sqlite3.connect("main.db")
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
+async def get_all_subscriptions_data() -> List[Dict[str, Any]]:
+    subscriptions_data = []
     try:
-        cursor.execute("""
-            SELECT
-                st.name AS subscription_name,
-                st.description AS subscription_description,
-                st.word_limit,
-                sp.duration_days,
-                sp.price,
-                sp.is_active AS price_is_active
-            FROM
-                subscription_types st
-            JOIN
-                subscription_prices sp ON st.id = sp.subscription_type_id
-            ORDER BY
-                st.id, sp.duration_days;
-        """)
-        subscriptions_data = cursor.fetchall()
+        async with aiosqlite.connect("main.db") as db:
+            db.row_factory = aiosqlite.Row # Устанавливаем row_factory для доступа по именам столбцов
+            async with db.execute("""
+                SELECT
+                    st.name AS subscription_name,
+                    st.description AS subscription_description,
+                    st.word_limit,
+                    sp.duration_days,
+                    sp.price,
+                    sp.is_active AS price_is_active,
+                    st.id AS subscription_type_id, -- Добавляем ID типа подписки
+                    sp.id AS subscription_price_id -- Добавляем ID конкретной цены подписки
+                FROM
+                    subscription_types st
+                JOIN
+                    subscription_prices sp ON st.id = sp.subscription_type_id
+                WHERE sp.is_active = 1 -- Учитываем только активные цены
+                ORDER BY
+                    st.id, sp.duration_days;
+            """) as cursor:
+                rows = await cursor.fetchall()
+                subscriptions_data = [dict(row) for row in rows]
+        log(f"DB: Successfully retrieved {len(subscriptions_data)} subscription price entries.", level="debug")
         return subscriptions_data
-    finally:
-        conn.close()
+    except aiosqlite.Error as e:
+        log(f"DB ERROR: Ошибка при получении данных о подписках: {e}", level="error")
+        return []
 
 
 def get_subscription_types_for_admin():
@@ -1242,31 +1235,37 @@ def get_active_user_subscription_end_date(user_id: int):
     finally:
         conn.close()
 
+async def get_full_user_info_by_telegram_id(telegram_id: int) -> Optional[Dict[str, Any]]:
+    try:
+        async with aiosqlite.connect("main.db") as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("SELECT id, first_name, last_name FROM users WHERE telegram_id = ?", (telegram_id,)) as cursor:
+                user_info = await cursor.fetchone()
+                return dict(user_info) if user_info else None
+    except aiosqlite.Error as e:
+        log(f"DB ERROR: Ошибка при получении информации о пользователе по Telegram ID {telegram_id}: {e}", level="error")
+        return None
 
+async def get_user_info_by_internal_id(internal_id: int) -> Optional[Dict[str, Any]]:
+    try:
+        async with aiosqlite.connect("main.db") as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("SELECT id, first_name, last_name, telegram_id FROM users WHERE id = ?", (internal_id,)) as cursor:
+                user = await cursor.fetchone()
+                return dict(user) if user else None
+    except aiosqlite.Error as e:
+        log(f"DB ERROR: Ошибка при получении информации о пользователе по внутреннему ID {internal_id}: {e}", level="error")
+        return None
 
-
-def get_full_user_info_by_telegram_id(telegram_id: int):
-    conn = sqlite3.connect("main.db")
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT id, first_name, last_name
-        FROM users
-        WHERE telegram_id = ?;
-    """, (telegram_id,))
-    user_info = cursor.fetchone()
-    conn.close()
-    return user_info
-
-def get_user_info_by_internal_id(internal_id: int):
-    conn = sqlite3.connect("main.db")
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT id, first_name, last_name, telegram_id
-        FROM users
-        WHERE id = ?;
-    """, (internal_id,))
-    user = cursor.fetchone()
-    conn.close()
-    return user
+async def has_user_used_trial_subscription(internal_user_id: int) -> bool:
+    try:
+        async with aiosqlite.connect("main.db") as db:
+            async with db.execute(
+                "SELECT 1 FROM subscriptions WHERE user_id = ? AND subscription_type_id = 1 LIMIT 1",
+                (internal_user_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+                return row is not None
+    except aiosqlite.Error as e:
+        log(f"DB ERROR: Ошибка при проверке использования пробной подписки для user_id {internal_user_id}: {e}", level="error")
+        return True

@@ -135,7 +135,7 @@ async def filter_announcements_by_keywords(new_announcements: list) -> list[tupl
     log(f"DEBUG: Данные по активным подпискам: {active_subs_data}", level="debug") # Может быть очень много данных!
     
     # 3. Собираем итоговую карту актуальных ключевых слов с учетом лимитов
-    active_and_limited_keyword_map, users_to_notify = build_active_and_limited_keywords_map(
+    active_and_limited_keyword_map, users_to_notify = await build_active_and_limited_keywords_map(
         raw_keywords_data, 
         active_subs_data
     )

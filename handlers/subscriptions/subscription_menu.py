@@ -3,12 +3,14 @@ from aiogram.types import Message, CallbackQuery
 from aiogram.fsm.context import FSMContext
 from datetime import datetime
 
+from notifications import send_prices_to_user
 from db import get_internal_user_id_from_telegram_id_db
 from db_subscriptions import get_active_user_subscription
 from handlers.subscriptions.buy_subscription import start_buy_subscription
 from handlers.subscriptions.info_subscription import show_my_subscription
 from states import UserSubscription
 from logger import log
+from keyboards import get_trial_upgrade_keyboard
 
 subscription_menu_router = Router()
 
@@ -47,4 +49,32 @@ async def handle_subscription_menu(update: Message | CallbackQuery, state: FSMCo
         
     else:
         # --- СЦЕНАРИЙ 2: У пользователя НЕТ активной подписки ---
+        await send_prices_to_user(update)
         await start_buy_subscription(update, state)
+
+
+async def inform_trial_user_about_upgrade(update: Message | CallbackQuery, state: FSMContext):
+    message_to_edit = update.message if isinstance(update, CallbackQuery) else update
+    user_telegram_id = update.from_user.id 
+
+    if isinstance(update, CallbackQuery):
+        await update.answer()
+
+    log(f"INFO: Пользователь {user_telegram_id} на пробной подписке пытается сменить план.", level="info")
+
+    text = (
+        "ℹ️ **Вы сейчас используете пробную подписку.**\n\n"
+        "Чтобы получить доступ ко всем возможностям бота без ограничений и на больший срок, "
+        "вы можете приобрести одну из наших платных подписок."
+    )
+
+    keyboard = get_trial_upgrade_keyboard()
+    
+    if isinstance(update, CallbackQuery):
+        try:
+            await message_to_edit.edit_text(text, parse_mode="Markdown", reply_markup=keyboard)
+        except Exception as e:
+            log(f"WARNING: Не удалось отредактировать сообщение в inform_trial_user_about_upgrade: {e}", level="warning")
+            await message_to_edit.answer(text, parse_mode="Markdown", reply_markup=keyboard)
+    else: # Если это Message
+        await message_to_edit.answer(text, parse_mode="Markdown", reply_markup=keyboard)

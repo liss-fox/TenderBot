@@ -9,6 +9,7 @@ from aiogram.filters import StateFilter
 from aiogram.exceptions import TelegramBadRequest
 from bot_instance import bot
 from logger import log
+from config import ADMIN_IDS
 
 from keyboards import filter_options_keyboard, keyword_filter_menu, user_filters_keyboard, \
     get_matches_keyboard, favorites_keyboard, get_region_filter_keyboard
@@ -92,7 +93,7 @@ async def handle_keyword_filter(callback: CallbackQuery, state: FSMContext):
         return
 
     # Получаем ключевые слова из отдельной таблицы
-    existing_keywords = get_all_keyword_by_filter_id(filter_id)
+    existing_keywords = await get_all_keyword_by_filter_id(filter_id)
 
     if not existing_keywords:
         await callback.message.edit_text(
@@ -144,36 +145,45 @@ async def update_keywords(message: Message, state: FSMContext, bot: bot):
         await state.clear()
         log(f"ERROR: update_keywords: Не удалось получить filter_id для пользователя {user_telegram_id}. State cleared.", level="error")
         return
+    
+    is_current_user_admin = user_telegram_id in ADMIN_IDS
 
     # --- 1. Проверка подписки и получение лимита ---
     log(f"DEBUG: update_keywords: Получение активной подписки для Internal ID: {internal_user_id}", level="debug")
     active_sub = await get_active_user_subscription(internal_user_id)
     word_limit = 0
 
-    if active_sub:
-        log(f"DEBUG: update_keywords: Активная подписка найдена: {active_sub.get('id')}, type_id: {active_sub.get('subscription_type_id')}", level="debug")
-        subscription_type_id = active_sub.get('subscription_type_id')
-        if subscription_type_id:
-            log(f"DEBUG: update_keywords: Получение инфо о типе подписки {subscription_type_id}", level="debug")
-            sub_type_details = await get_subscription_type_info(subscription_type_id)
-            if sub_type_details:
-                word_limit = sub_type_details.get('word_limit', 0)
-                log(f"DEBUG: update_keywords: Лимит слов для подписки: {word_limit}", level="debug")
-            else:
-                log(f"WARNING: update_keywords: Не удалось получить детали для subscription_type_id: {subscription_type_id}", level="warning")
-        else:
-            log(f"WARNING: update_keywords: В активной подписке отсутствует subscription_type_id для пользователя {internal_user_id}", level="warning")
+    if is_current_user_admin:
+        word_limit = 9999  # Устанавливаем максимальный лимит для админов
+        log(f"INFO: update_keywords: Пользователь {user_telegram_id} является админом, установлен лимит слов: {word_limit}", level="info")
     else:
-        log(f"INFO: update_keywords: Активная подписка не найдена для пользователя {internal_user_id}", level="info")
-        await message.answer(
-            "🚫 У вас нет активной подписки или она истекла. "
-            "Для добавления ключевых слов необходимо приобрести подписку."
-        )
-        await state.clear()
-        return
+        log(f"DEBUG: update_keywords: Получение активной подписки для Internal ID: {internal_user_id}", level="debug")
+        active_sub = await get_active_user_subscription(internal_user_id)
+        
+        if active_sub:
+            log(f"DEBUG: update_keywords: Активная подписка найдена: {active_sub.get('id')}, type_id: {active_sub.get('subscription_type_id')}", level="debug")
+            subscription_type_id = active_sub.get('subscription_type_id')
+            if subscription_type_id:
+                log(f"DEBUG: update_keywords: Получение инфо о типе подписки {subscription_type_id}", level="debug")
+                sub_type_details = await get_subscription_type_info(subscription_type_id)
+                if sub_type_details:
+                    word_limit = sub_type_details.get('word_limit', 0)
+                    log(f"DEBUG: update_keywords: Лимит слов для подписки: {word_limit}", level="debug")
+                else:
+                    log(f"WARNING: update_keywords: Не удалось получить детали для subscription_type_id: {subscription_type_id}", level="warning")
+            else:
+                log(f"WARNING: update_keywords: В активной подписке отсутствует subscription_type_id для пользователя {internal_user_id}", level="warning")
+        else:
+            log(f"INFO: update_keywords: Активная подписка не найдена для пользователя {internal_user_id}", level="info")
+            await message.answer(
+                "🚫 У вас нет активной подписки или она истекла. "
+                "Для добавления ключевых слов необходимо приобрести подписку."
+            )
+            await state.clear()
+            return
 
     log(f"DEBUG: update_keywords: Получение существующих уникальных слов для Internal ID: {internal_user_id}", level="debug")
-    existing_unique_keywords_set = get_user_unique_keywords_set(user_telegram_id)
+    existing_unique_keywords_set = await get_user_unique_keywords_set(user_telegram_id)
     current_unique_keywords_count = len(existing_unique_keywords_set)
     
     log(f"DEBUG: update_keywords: Текущее количество уникальных слов: {current_unique_keywords_count}", level="debug")
@@ -212,19 +222,19 @@ async def update_keywords(message: Message, state: FSMContext, bot: bot):
     
     # --- 4. Выполняем массовую вставку в БД ---
     log(f"DEBUG: update_keywords: Вызов add_keywords_to_filter_batch для filter_id: {filter_id} со словами: {keywords_to_add_to_db}", level="debug")
-    add_keywords_to_filter_batch(filter_id, keywords_to_add_to_db) 
+    await add_keywords_to_filter_batch(filter_id, keywords_to_add_to_db) 
     
     # --- 5. Формируем ответ пользователю ---
     response_messages = []
     
     # Получаем финальное количество уникальных слов ПОСЛЕ всех операций
-    final_unique_keyword_count = len(get_user_unique_keywords_set(user_telegram_id))
+    final_unique_keyword_count = len(await get_user_unique_keywords_set(user_telegram_id))
     log(f"DEBUG: update_keywords: Финальное количество уникальных слов: {final_unique_keyword_count}", level="debug")
 
 
     if keywords_to_add_to_db:
         log(f"DEBUG: update_keywords: Получение всех слов для filter_id: {filter_id} для отображения.", level="debug")
-        combined_keywords_in_filter = get_all_keyword_by_filter_id(filter_id)
+        combined_keywords_in_filter = await get_all_keyword_by_filter_id(filter_id)
         response_messages.append(
             f"✅ Ключевые слова добавлены: <b>{', '.join(combined_keywords_in_filter)}</b>"
         )
@@ -324,7 +334,7 @@ async def select_filter_callback(callback: CallbackQuery, state: FSMContext):
     # Сохраняем filter_id и имя в FSM, но не переводим пока в меню редактирования
     await state.update_data(filter_id=filter_id, filter_name=filter["name"])
 
-    keywords = get_all_keyword_by_filter_id(filter_id)
+    keywords = await get_all_keyword_by_filter_id(filter_id)
     regions = get_regions_for_filter(filter_id)  # <-- вот тут заменили
     region_names = [REGION_CODES.get(code, code) for code in regions]
 

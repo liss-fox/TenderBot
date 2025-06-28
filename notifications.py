@@ -1,7 +1,7 @@
 import sqlite3
 from aiogram import Bot, F, types
-from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
-from db import get_internal_user_id_from_telegram_id_db, get_user_info_by_internal_id
+from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from db import get_internal_user_id_from_telegram_id_db, get_user_info_by_internal_id, get_all_subscriptions_data
 from db_notifications import get_last_notification_time, log_notification_sent
 from config import ADMIN_IDS, KEYWORD_LIMIT_NOTIFICATION_COOLDOWN_HOURS
 from logger import log
@@ -86,7 +86,7 @@ async def notify_admin_about_payment_proof(
         log(f"ERROR: Не удалось получить internal_user_id для Telegram ID {user_telegram_id} при отправке уведомления админу.", level="error")
         return
 
-    user_data_from_db = get_user_info_by_internal_id(internal_user_id)
+    user_data_from_db = await get_user_info_by_internal_id(internal_user_id)
     registered_user_name = get_registered_user_name(user_data_from_db, internal_user_id)
 
     operation_title_map = {
@@ -220,3 +220,41 @@ async def send_keyword_limit_exceeded_notification(
         except Exception as e:
             log(f"Не удалось отправить уведомление о лимите ключевых слов пользователю Telegram ID {telegram_id}: {e}", level="error")
 
+
+async def send_prices_to_user(update: Message | CallbackQuery):
+    if isinstance(update, CallbackQuery):
+        await update.answer() 
+        message_to_send = update.message
+    else:
+        message_to_send = update
+
+    subscriptions_data = await get_all_subscriptions_data()
+
+    response_message_parts = ["📊 **Доступные Подписки и Цены:**\n"]
+    current_subscription_name = None
+
+    if not subscriptions_data:
+        response_message_parts.append("В базе данных пока нет информации о подписках.")
+    else:
+        for row in subscriptions_data:
+            if row['subscription_name'] != current_subscription_name:
+                if current_subscription_name is not None:
+                    response_message_parts.append("\n")
+                response_message_parts.append(f"✨ **{row['subscription_name']}**\n")
+                if row['subscription_description']:
+                    response_message_parts.append(f"   _Описание:_ {row['subscription_description']}\n")
+                response_message_parts.append(f"   _Лимит слов:_ {row['word_limit']}\n")
+                current_subscription_name = row['subscription_name']
+
+            display_price = f"{int(row['price'])} тг" 
+
+            response_message_parts.append(
+                f"   - Срок: {row['duration_days']} дней | Цена: {display_price}\n"
+            )
+    
+    response_text = "".join(response_message_parts)
+
+    await message_to_send.answer(
+        response_text,
+        parse_mode="Markdown"
+    )
