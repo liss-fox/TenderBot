@@ -601,3 +601,80 @@ async def get_all_active_subscriptions_with_limits(conn: aiosqlite.Connection) -
     
     log(f"DB: Successfully retrieved {len(active_subscriptions_data)} active subscriptions.", level="debug")
     return active_subscriptions_data
+
+@with_db_connection
+async def get_all_active_subscriptions_for_admin(conn: aiosqlite.Connection) -> List[Dict[str, Any]]:
+    cursor = await conn.cursor()
+    active_subscriptions = []
+    await cursor.execute("""
+        SELECT
+            s.id AS subscription_id,
+            s.start_date,
+            s.end_date,
+            s.bought_price_amount,
+            s.bought_duration_days,
+            s.is_active,
+            s.operation_type,
+            u.telegram_id AS user_telegram_id,
+            u.first_name AS user_first_name,
+            u.last_name AS user_last_name,
+            st.name AS subscription_type_name,
+            st.description AS subscription_type_description,
+            st.word_limit
+        FROM
+            subscriptions s
+        JOIN
+            users u ON s.user_id = u.id
+        JOIN
+            subscription_types st ON s.subscription_type_id = st.id
+        WHERE
+            s.is_active = 1
+        ORDER BY
+            s.end_date ASC;
+    """)
+    rows = await cursor.fetchall()
+
+    for row in rows:
+        sub_info = dict(row)
+        active_subscriptions.append(sub_info)
+
+    return active_subscriptions
+
+@with_db_connection
+async def get_subscription_types_for_admin(conn: aiosqlite.Connection) -> List[Dict[str, Any]]:
+    types = []
+    cursor = await conn.cursor()
+    await cursor.execute("SELECT id, name, description, word_limit, code FROM subscription_types ORDER BY word_limit ASC")
+    rows = await cursor.fetchall()
+    types = [dict(row) for row in rows]
+    return types
+
+
+@with_db_connection
+async def get_prices_for_subscription_type(conn: aiosqlite.Connection, subscription_type_id: int) -> List[Dict[str, Any]]:
+    prices = []
+    cursor = await conn.cursor()
+    await cursor.execute("""
+        SELECT id, duration_days, price, is_active 
+        FROM subscription_prices 
+        WHERE subscription_type_id = ? 
+        ORDER BY duration_days ASC
+    """, (subscription_type_id,))
+    rows = await cursor.fetchall()
+    prices = [dict(row) for row in rows]
+    return prices
+
+
+@with_db_connection
+async def update_subscription_type_word_limit(conn: aiosqlite.Connection, subscription_type_id: int, new_word_limit: int) -> bool:
+    cursor = await conn.cursor()
+    await cursor.execute("""
+        UPDATE subscription_types
+        SET word_limit = ?
+        WHERE id = ?
+    """, (new_word_limit, subscription_type_id))
+    await conn.commit()
+    log(f"DB: Лимит слов для subscription_type_id {subscription_type_id} обновлен до {new_word_limit}.", level="info")
+    return True
+
+

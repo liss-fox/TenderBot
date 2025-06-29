@@ -1,5 +1,6 @@
+import asyncio
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-
+from typing import List, Dict, Any, Optional
 from db import (
     get_all_filter_keywords_with_filter_ids, 
     get_filter_by_id, 
@@ -10,7 +11,9 @@ from db import (
     get_all_announcements, 
     save_matches_to_shown_tables, 
     get_lot_regions,
-    get_filters_regions, get_all_raw_filter_keywords_with_user_ids
+    get_filters_regions, 
+    get_all_raw_filter_keywords_with_user_ids,
+    save_filtered_items_to_shown_tables_batch
 )
 from db_subscriptions import (
     get_all_active_subscriptions_with_limits
@@ -108,17 +111,31 @@ async def filter_new_lots(new_lots: list, bot):
     filtered_by_region = filter_by_regions(filtered_by_keywords)
     log(f"[FILTER] После фильтрации по регионам осталось {len(filtered_by_region)} записей.")
 
-    for lot, filter_id, keyword in filtered_by_region:
-        filter_data = get_filter_by_id(filter_id)
-        user_id = get_user_id_by_filter_id(filter_id)
-        if not (filter_data and user_id):
+    items_to_save_in_batch = []
+
+    for ann, filter_id, keyword in filtered_by_region:
+        filter_data = await get_filter_by_id(filter_id) 
+        user_id_from_filter = await get_user_id_by_filter_id(filter_id) # Используем асинхронную версию
+        
+        if not (filter_data and user_id_from_filter):
+            log(f"WARNING: Пропущены объявление {ann.get('id')} из-за отсутствия данных фильтра или пользователя.", level="warning")
             continue
 
-        await send_lot_to_user(bot, user_id, lot, filter_data)
-        add_shown_lot(user_id, lot_id=lot["id"], filter_id=filter_id, filter_keyword=keyword)
+        # Отправляем объявление пользователю
+        # Здесь используем user_id_from_filter, полученный из БД
+        await send_announcement_to_user(bot, user_id_from_filter, ann, filter_data)
+        
+        # Добавляем объявление в список для пакетного сохранения
+        items_to_save_in_batch.append((
+            {"type": "announcement", "announcement_id": ann["id"]}, # item_data для пакетной функции
+            filter_id, 
+            keyword
+        ))
+    
+    # Вызываем новую функцию для пакетного сохранения всех показанных элементов ОДИН РАЗ после цикла
+    await save_filtered_items_to_shown_tables_batch(items_to_save_in_batch)
 
-    log("[FILTER] Фильтрация завершена.")
-
+    log("[FILTER] Фильтрация объявлений завершена.")
 
 #####################################################
 
@@ -239,14 +256,25 @@ async def filter_new_announcements(new_announcements: list, bot):
     filtered_by_region = await filter_announcements_by_regions(filtered_by_keywords)
     log(f"[FILTER] После фильтрации по регионам осталось {len(filtered_by_region)} записей.")
 
+    items_to_save_in_batch = []
+
     for ann, filter_id, keyword in filtered_by_region:
-        filter_data = get_filter_by_id(filter_id)
-        user_id = get_user_id_by_filter_id(filter_id)
-        if not (filter_data and user_id):
+        filter_data = await get_filter_by_id(filter_id) 
+        user_id_from_filter = await get_user_id_by_filter_id(filter_id)
+        
+        if not (filter_data and user_id_from_filter):
+            log(f"WARNING: Пропущены объявление {ann.get('id')} из-за отсутствия данных фильтра или пользователя.", level="warning")
             continue
 
-        await send_announcement_to_user(bot, user_id, ann, filter_data)
-        add_shown_announcement(user_id, announcement_id=ann["id"], filter_id=filter_id, filter_keyword=keyword)
+        await send_announcement_to_user(bot, user_id_from_filter, ann, filter_data)
+        
+        items_to_save_in_batch.append((
+            {"type": "announcement", "announcement_id": ann["id"]}, # item_data для пакетной функции
+            filter_id, 
+            keyword
+        ))
+    
+    await save_filtered_items_to_shown_tables_batch(items_to_save_in_batch)
 
     log("[FILTER] Фильтрация объявлений завершена.")
 
@@ -256,51 +284,110 @@ async def filter_new_announcements(new_announcements: list, bot):
 async def find_and_show_initial_matches(bot, user_id, filter_id, new_keywords):
     matched_items_to_save = []
 
-    if ENABLE_LOTS_SYNC:
-        all_lots = get_all_lots()
+    progress_message = await bot.send_message(user_id, "🔍 Начинаю поиск совпадений. Это может занять некоторое время...")
+    progress_message_id = progress_message.message_id
 
-        for lot in all_lots:
+    async def _update_progress_status(stage_text: str, icon: str = "🔄"):
+        try:
+            await bot.edit_message_text(
+                chat_id=user_id,
+                message_id=progress_message_id,
+                text=f"{icon} {stage_text}"
+            )
+        except Exception as e:
+            # Логируем ошибку, если редактирование не удалось, но не блокируем основной поток
+            log(f"WARNING: Не удалось обновить сообщение о прогрессе для user {user_id}, msg_id {progress_message_id}: {e}", level="warning")
+
+    await _update_progress_status("Загрузка данных из базы...")
+
+    def _process_lots(lots: List[Dict], keywords: List[str]) -> List[Dict]:
+        local_matched_items = []
+        for lot in lots:
             matched_keyword_for_item = None
-            for kw in new_keywords:
+            for kw in keywords:
                 # Проверяем совпадение ключевого слова
                 if kw in lot["name_ru"].lower() or kw in lot["description_ru"].lower():
                     matched_keyword_for_item = kw
-                    break  # Берем первое совпавшее ключевое слово
-
+                    break
             if matched_keyword_for_item:
-                matched_items_to_save.append({
+                local_matched_items.append({
                     "type": "lot",
                     "id": lot["id"],
                     "lot_id": lot["lot_id"],
                     "title": lot["name_ru"],
-                    "filter_keyword": matched_keyword_for_item  # Добавляем найденное ключевое слово
+                    "filter_keyword": matched_keyword_for_item
                 })
+        return local_matched_items
 
-    if ENABLE_ANNOUNCEMENTS_SYNC:
-        all_announcements = get_all_announcements()
-
-        for ann in all_announcements:
+    def _process_announcements(announcements: List[Dict], keywords: List[str]) -> List[Dict]:
+        local_matched_items = []
+        for ann in announcements:
             matched_keyword_for_item = None
-            for kw in new_keywords:
-                # Проверяем совпадение ключевого слова
-                if kw in ann["name_ru"].lower():  # В объявлениях, судя по коду, поиск только по name_ru
+            for kw in keywords:
+                if kw in ann["name_ru"].lower():
                     matched_keyword_for_item = kw
-                    break  # Берем первое совпавшее ключевое слово
-
+                    break
             if matched_keyword_for_item:
-                matched_items_to_save.append({
+                local_matched_items.append({
                     "type": "announcement",
                     "id": ann["id"],
                     "announcement_id": ann["announcement_id"],
                     "title": ann["name_ru"],
-                    "filter_keyword": matched_keyword_for_item  # Добавляем найденное ключевое слово
+                    "filter_keyword": matched_keyword_for_item
                 })
+        return local_matched_items
 
-    save_matches_to_shown_tables(user_id, filter_id, matched_items_to_save)
+
+    lots_data = []
+    if ENABLE_LOTS_SYNC:
+        await _update_progress_status("Загрузка лотов из базы...")
+        lots_data = await get_all_lots()
+
+    announcements_data = []
+    if ENABLE_ANNOUNCEMENTS_SYNC:
+        await _update_progress_status("Загрузка объявлений из базы...")
+        announcements_data = await get_all_announcements()
+
+    await _update_progress_status("Обработка данных (это может занять некоторое время)...")
+
+    new_keywords_for_matching = [kw.lower() for kw in new_keywords]
+    
+    matched_lots = []
+    if lots_data:
+        matched_lots = await asyncio.to_thread(_process_lots, lots_data, new_keywords_for_matching) 
+
+    matched_announcements = []
+    if announcements_data:
+        matched_announcements = await asyncio.to_thread(_process_announcements, announcements_data, new_keywords_for_matching)
+
+    matched_items_to_save = matched_lots + matched_announcements
+
+    await _update_progress_status("Сохранение найденных совпадений...(может занять какое то время)")
+    await save_matches_to_shown_tables(user_id, filter_id, matched_items_to_save)
 
     if matched_items_to_save:
+        final_text = f"✅ Поиск завершен! Найдено совпадений: {len(matched_items_to_save)}"
         keyboard = get_matches_keyboard(user_id=user_id, filter_id=filter_id, page=1)
-        await bot.send_message(user_id, f"🔍 Найдено совпадений: {len(matched_items_to_save)}", reply_markup=keyboard)
+        try:
+            await bot.edit_message_text(
+                chat_id=user_id,
+                message_id=progress_message_id,
+                text=final_text
+            )
+            # Отправляем отдельное сообщение с клавиатурой, так как редактирование клавиатуры на edit_text может быть сложнее
+            await bot.send_message(user_id, "Используйте кнопки ниже для просмотра:", reply_markup=keyboard)
+        except Exception as e:
+            log(f"WARNING: Не удалось отредактировать финальное сообщение о прогрессе (есть совпадения): {e}", level="warning")
+            await bot.send_message(user_id, final_text, reply_markup=keyboard) # Отправляем новое, если не удалось отредактировать
     else:
-        await bot.send_message(user_id, "❌ Совпадений не найдено.")
+        final_text = "❌ Поиск завершен. Совпадений не найдено."
+        try:
+            await bot.edit_message_text(
+                chat_id=user_id,
+                message_id=progress_message_id,
+                text=final_text
+            )
+        except Exception as e:
+            log(f"WARNING: Не удалось отредактировать финальное сообщение о прогрессе (нет совпадений): {e}", level="warning")
+            await bot.send_message(user_id, final_text) # Отправляем новое, если не удалось отредактировать
 

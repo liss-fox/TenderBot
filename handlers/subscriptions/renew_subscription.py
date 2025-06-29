@@ -19,6 +19,9 @@ from keyboards import (
     get_renewal_prices_keyboard,
     get_renewal_confirmation_keyboard
 )
+from db_payment_cards import (
+    get_formatted_payment_cards_info
+)
 from db import get_full_user_info_by_telegram_id, get_internal_user_id_from_telegram_id_db
 from notifications import notify_admin_about_payment_proof
 from logger import log
@@ -158,37 +161,35 @@ async def proceed_to_renewal_payment_handler(callback: CallbackQuery, state: FSM
 
     selected_price = pending_renewal['amount_to_pay'] # Get the amount from the pending operation
 
+    payment_cards_info = await get_formatted_payment_cards_info()
+
     payment_instructions = (
-        f"💳 **Для оплаты продления переведите {selected_price} тг на карту:**\n\n"
-        f"`{PAY_CARD_NUMBER}`\n"
-        f"(нажмите что бы скопировать)\n"
-        f"🏦 **Банк:** {BANK_NAME}\n\n"
+        f"💳 **Для оплаты продления переведите {selected_price} тг на одну из следующих карт:**\n\n"
+        f"{payment_cards_info}\n" # Вставляем информацию о картах
         f"**Важно:** После перевода, пожалуйста, **пришлите скриншот или PDF-файл чека** в этот чат. "
         f"Администратор проверит ваш платеж и продлит подписку."
     )
 
-    # Edit the existing message to show payment instructions
     try:
         await callback.message.edit_text(
             payment_instructions,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_renewal")]
+                [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_payment_renewal")] # Отдельный callback для отмены продления
             ]),
             parse_mode="Markdown"
         )
     except TelegramBadRequest as e:
-        # This error occurs if the message hasn't changed or is too old to edit
-        log(f"Failed to edit message in proceed_to_renewal_payment_handler: {e}. Sending new message instead.")
+        log(f"Failed to edit message in confirm_renewal_purchase_and_show_payment: {e}. Sending new message instead.", level="warning")
         await callback.message.answer(
             payment_instructions,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_renewal")]
+                [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_payment_renewal")]
             ]),
             parse_mode="Markdown"
         )
     
-    # Set the state to waiting for payment proof
-    await state.set_state(UserSubscription.waiting_for_renewal_payment_proof) # Keep the specific renewal state
+    await state.set_state(UserSubscription.waiting_for_renewal_payment_proof)
+    await state.update_data(selected_renewal_price_id=price_id)
 
 
 

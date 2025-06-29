@@ -4,7 +4,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 import json
 
-from typing import Set, List, Dict, Any, Optional
+from typing import Set, List, Dict, Any, Optional, Tuple
 from logger import log
 
 
@@ -209,6 +209,30 @@ def init_db():
     )
     """)
 
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS support_tickets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_telegram_id INTEGER NOT NULL,
+        user_message_text TEXT NOT NULL,
+        status TEXT DEFAULT 'open', -- Статус тикета: 'open', 'in_progress', 'closed'
+        admin_telegram_id INTEGER, -- ID админа, который взял тикет или ответил
+        admin_reply_text TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        replied_at DATETIME -- Время ответа админа
+    )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS payment_cards (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bank_name TEXT NOT NULL,
+        card_number TEXT NOT NULL,
+        is_active BOOLEAN DEFAULT 1,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME
+    )
+    """)
+
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_categories_parent_id ON categories(parent_id);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_filters_user_id ON filters(user_id);")
 
@@ -356,16 +380,18 @@ def create_filter(user_id: int, name: str) -> int:
     return cursor.lastrowid  # Это filter_id
 
 
-def get_filter_by_id(filter_id: int) -> dict | None:
-    conn = sqlite3.connect("main.db")
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
+async def get_filter_by_id(filter_id: int) -> Optional[Dict[str, Any]]:
+    try:
+        async with aiosqlite.connect("main.db") as conn:
+            conn.row_factory = aiosqlite.Row
+            cursor = await conn.cursor()
+            await cursor.execute("SELECT * FROM filters WHERE id = ?", (filter_id,))
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+    except Exception as e:
+        log(f"DB ERROR: Ошибка при получении данных фильтра по ID {filter_id}: {e}", level="error")
+        return None
 
-    cursor.execute("SELECT * FROM filters WHERE id = ?", (filter_id,))
-    row = cursor.fetchone()
-    conn.close()
-
-    return dict(row) if row else None
 
 async def get_all_keyword_by_filter_id(filter_id: int) -> List[str]:
     try:
@@ -639,23 +665,32 @@ def delete_oldest_announcements(count):
 
 ############################
 
-def get_all_lots():
-    conn = sqlite3.connect("main.db")
-    conn.row_factory = sqlite3.Row  # Это обязательно для получения строк с доступом по ключу
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, lot_id, name_ru, description_ru FROM lots")
-    rows = cursor.fetchall()
-    conn.close()
-    return [dict(row) for row in rows]  # Конвертируем Row в обычный словарь
+async def get_all_lots() -> List[Dict]:
+    db_path = "main.db" # Путь к вашей БД
+    try:
+        async with aiosqlite.connect(db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            cursor = await conn.cursor()
+            await cursor.execute("SELECT id, lot_id, name_ru, description_ru FROM lots")
+            rows = await cursor.fetchall()
+            return [dict(row) for row in rows]
+    except Exception as e:
+        log(f"DB Error in get_all_lots: {e}", level="error")
+        return []
 
-def get_all_announcements():
-    conn = sqlite3.connect("main.db")
-    conn.row_factory = sqlite3.Row  # Это обязательно для получения строк с доступом по ключу
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, announcement_id, name_ru FROM announcements")
-    rows = cursor.fetchall()
-    conn.close()
-    return [dict(row) for row in rows]  # Конвертируем Row в обычный словарь
+async def get_all_announcements() -> List[Dict]:
+    db_path = "main.db" # Путь к вашей БД
+    try:
+        async with aiosqlite.connect(db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            cursor = await conn.cursor()
+            await cursor.execute("SELECT id, announcement_id, name_ru FROM announcements")
+            rows = await cursor.fetchall()
+            return [dict(row) for row in rows]
+    except Exception as e:
+        log(f"DB Error in get_all_announcements: {e}", level="error")
+        return []
+
 
 def get_lot_by_id(tender_id: int) -> dict | None:
     conn = sqlite3.connect("main.db")
@@ -691,12 +726,15 @@ async def add_keywords_to_filter_batch(filter_id: int, keywords: List[str]) -> b
         log(f"ОШИБКА при массовом добавлении ключевых слов к фильтру {filter_id}: {e}", level="error")
         return False
 
-def remove_keyword_from_filter(filter_id: int, keyword: str):
-    conn = sqlite3.connect("main.db")
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM filter_keywords WHERE filter_id = ? AND keyword = ?", (filter_id, keyword))
-    conn.commit()
-    conn.close()
+async def remove_keyword_from_filter(filter_id: int, keyword: str):
+    try:
+        async with aiosqlite.connect("main.db") as conn:
+            cursor = await conn.cursor()
+            await cursor.execute("DELETE FROM filter_keywords WHERE filter_id = ? AND keyword = ?", (filter_id, keyword))
+            await conn.commit()
+            log(f"DB: Удалено ключевое слово '{keyword}' из фильтра {filter_id}.", level="debug")
+    except Exception as e:
+        log(f"[ERROR] Ошибка при удалении ключевого слова '{keyword}' из фильтра {filter_id}: {e}", level="error")
 
 
 def clear_keywords_by_filter_id(filter_id: int):
@@ -788,43 +826,51 @@ async def get_all_raw_filter_keywords_with_user_ids() -> List[Dict[str, Any]]:
 
 
 
-def get_user_id_by_filter_id(filter_id: int):
-    conn = sqlite3.connect("main.db")
-    cursor = conn.cursor()
-    cursor.execute("SELECT user_id FROM filters WHERE id = ?", (filter_id,))
-    row = cursor.fetchone()
-    conn.close()
-    if row:
-        return row[0]
-    return None
-
-def add_shown_lot(user_id: int, lot_id: int, filter_id: int, filter_keyword: str):
-    conn = sqlite3.connect("main.db")
-    cursor = conn.cursor()
+async def get_user_id_by_filter_id(filter_id: int) -> Optional[int]:
     try:
-        cursor.execute("""
-            INSERT INTO shown_lots (user_id, lot_id, filter_id, filter_keyword)
-            VALUES (?, ?, ?, ?)
-        """, (user_id, lot_id, filter_id, filter_keyword))
-        conn.commit()
+        async with aiosqlite.connect("main.db") as conn:
+            cursor = await conn.cursor()
+            await cursor.execute("SELECT user_id FROM filters WHERE id = ?", (filter_id,))
+            row = await cursor.fetchone()
+            if row:
+                return row[0]
+            return None
     except Exception as e:
-        log(f"[ERROR] Не удалось вставить в shown_lots: {e}")
-    finally:
-        conn.close()
+        log(f"DB ERROR: Ошибка при получении user_id по filter_id {filter_id}: {e}", level="error")
+        return None
 
-def add_shown_announcement(user_id: int, announcement_id: str, filter_id: int, filter_keyword: str):
-    conn = sqlite3.connect("main.db")
-    cursor = conn.cursor()
+async def add_shown_lot(conn: aiosqlite.Connection, user_id: int, lot_id: int, filter_id: int, keyword: str) -> Optional[int]:
+    """
+    Асинхронно добавляет запись о показанном лоте в БД, используя переданное соединение.
+    НЕ выполняет conn.commit() и НЕ закрывает соединение.
+    """
+    cursor = await conn.cursor()
     try:
-        cursor.execute("""
-            INSERT INTO shown_announcements (user_id, announcement_id, filter_id, filter_keyword)
-            VALUES (?, ?, ?, ?)
-        """, (user_id,announcement_id, filter_id, filter_keyword))
-        conn.commit()
+        await cursor.execute("""
+            INSERT OR IGNORE INTO shown_lots (user_id, lot_id, filter_id, filter_keyword, shown_at)
+            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+        """, (user_id, lot_id, filter_id, keyword))
+        return cursor.lastrowid
     except Exception as e:
-        log(f"[ERROR] Ошибка при добавлении shown_announcement: {e}")
-    finally:
-        conn.close()
+        log(f"[ERROR] Не удалось подготовить вставку в shown_lots для лота {lot_id}: {e}", level="error")
+        return None
+
+
+async def add_shown_announcement(conn: aiosqlite.Connection, user_id: int, announcement_id: int, filter_id: int, keyword: str) -> Optional[int]:
+    """
+    Асинхронно добавляет запись о показанном объявлении в БД, используя переданное соединение.
+    НЕ выполняет conn.commit() и НЕ закрывает соединение.
+    """
+    cursor = await conn.cursor()
+    try:
+        await cursor.execute("""
+            INSERT OR IGNORE INTO shown_announcements (user_id, announcement_id, filter_id, filter_keyword, shown_at)
+            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+        """, (user_id, announcement_id, filter_id, keyword))
+        return cursor.lastrowid
+    except Exception as e:
+        log(f"[ERROR] Ошибка при подготовке вставки shown_announcement для объявления {announcement_id}: {e}", level="error")
+        return None
 
 def get_shown_lots_by_filter_id(user_id: int, filter_id: int):
     conn = sqlite3.connect("main.db")
@@ -860,13 +906,56 @@ def get_shown_announcements_by_filter_id(user_id: int, filter_id: int):
 
     return [{"id": row["id"], "title": row["title"], "type": "announcement", "shown_at": row["shown_at"]} for row in rows]
 
-def save_matches_to_shown_tables(user_id, filter_id, matched_items):
-    for item in matched_items:
-        keyword = item["filter_keyword"]
-        if item["type"] == "lot":
-            add_shown_lot(user_id, item["lot_id"], filter_id, keyword)
-        elif item["type"] == "announcement":
-            add_shown_announcement(user_id, item["announcement_id"], filter_id, keyword)
+async def save_matches_to_shown_tables(user_id, filter_id, matched_items):
+    if not matched_items:
+        log(f"DEBUG: save_matches_to_shown_tables: Нет совпадений для сохранения для user_id {user_id}, filter_id {filter_id}.", level="debug")
+        return
+
+    try:
+        async with aiosqlite.connect("main.db") as conn:
+            for item in matched_items:
+                keyword = item["filter_keyword"]
+                if item["type"] == "lot":
+                    # Передаем ОБЪЕКТ СОЕДИНЕНИЯ 'conn'
+                    await add_shown_lot(conn, user_id, item["lot_id"], filter_id, keyword) 
+                elif item["type"] == "announcement":
+                    # Передаем ОБЪЕКТ СОЕДИНЕНИЯ 'conn'
+                    await add_shown_announcement(conn, user_id, item["announcement_id"], filter_id, keyword)    
+            await conn.commit()
+            log(f"INFO: save_matches_to_shown_tables: Успешно сохранено {len(matched_items)} совпадений для user_id {user_id}, filter_id {filter_id}.", level="info")
+    except Exception as e:
+        log(f"[ERROR] Ошибка при пакетном сохранении совпадений для user_id {user_id}, filter_id {filter_id}: {e}", level="error")
+
+
+async def save_filtered_items_to_shown_tables_batch(items_to_process: List[Tuple[Dict, int, str]]):
+    db_path = "main.db" # Путь к вашей БД
+    if not items_to_process:
+        log(f"DEBUG: save_filtered_items_to_shown_tables_batch: Нет элементов для сохранения.", level="debug")
+        return
+
+    try:
+        async with aiosqlite.connect(db_path) as conn:
+            for item_data, filter_id, keyword in items_to_process:
+                user_id = await get_user_id_by_filter_id(filter_id) 
+                
+                if not user_id:
+                    log(f"WARNING: Не удалось получить user_id для filter_id {filter_id} при пакетном сохранении. Пропускаем.", level="warning")
+                    continue
+
+                item_type = item_data.get("type")
+                if item_type == "lot":
+                    await add_shown_lot(conn, user_id, item_data["lot_id"], filter_id, keyword) 
+                elif item_type == "announcement":
+                    await add_shown_announcement(conn, user_id, item_data["announcement_id"], filter_id, keyword)
+                else:
+                    log(f"WARNING: Неизвестный тип элемента '{item_type}' при пакетном сохранении.", level="warning")
+            
+            await conn.commit()
+            log(f"INFO: save_filtered_items_to_shown_tables_batch: Успешно сохранено {len(items_to_process)} элементов в БД.", level="info")
+    except Exception as e:
+        log(f"[ERROR] Ошибка при пакетном сохранении отфильтрованных элементов: {e}", level="error")
+        # async with блок автоматически откатит изменения при выходе по исключению
+
 
 
 
@@ -1160,16 +1249,6 @@ async def get_all_subscriptions_data() -> List[Dict[str, Any]]:
         log(f"DB ERROR: Ошибка при получении данных о подписках: {e}", level="error")
         return []
 
-
-def get_subscription_types_for_admin():
-    conn = sqlite3.connect("main.db")
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    try:
-        cursor.execute("SELECT id, code, name FROM subscription_types ORDER BY id;")
-        return cursor.fetchall()
-    finally:
-        conn.close()
 
 def get_prices_for_subscription_type(subscription_type_id: int):
     conn = sqlite3.connect("main.db")

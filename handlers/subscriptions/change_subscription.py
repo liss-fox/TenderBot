@@ -17,6 +17,9 @@ from db_subscriptions import (
 from db import (
     get_internal_user_id_from_telegram_id_db
 )
+from db_payment_cards import (
+    get_formatted_payment_cards_info
+)
 from keyboards import (
     get_change_subscription_options_keyboard,
     get_change_purchase_confirmation_keyboard
@@ -234,11 +237,11 @@ async def change_proceed_to_payment_handler(callback: CallbackQuery, state: FSMC
         await state.clear()
         return
 
+    payment_cards_info = await get_formatted_payment_cards_info()
+    
     payment_info_text = (
-        f"Для смены текущего тарифа на **{target_price_details['subscription_name']}** переведите **{int(amount_to_pay)} тг** на карту:\n\n"
-        f"💳 **Карта:** `{PAY_CARD_NUMBER}`\n"
-        f"(нажмите что бы скопировать)\n"
-        f"🏦 **Банк:** {BANK_NAME}\n\n"
+        f"Для смены текущего тарифа на **{target_price_details['subscription_name']}** переведите **{int(amount_to_pay)} тг** на одну из следующих карт:\n\n"
+        f"{payment_cards_info}\n" # Вставляем информацию о картах
         f"После оплаты, пожалуйста, **отправьте скриншот или фото чека** в этот чат."
     )
     

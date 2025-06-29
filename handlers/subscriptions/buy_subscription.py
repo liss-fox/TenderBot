@@ -20,6 +20,9 @@ from db import (
     has_user_used_trial_subscription,
     get_all_subscriptions_data
 )
+from db_payment_cards import (
+    get_formatted_payment_cards_info
+)
 from keyboards import (
     get_available_subscription_types_keyboard,
     get_subscription_prices_keyboard,
@@ -230,11 +233,11 @@ async def send_payment_instructions(callback: CallbackQuery, state: FSMContext):
         remaining_value=None
     )
 
+    payment_cards_info = await get_formatted_payment_cards_info()
+
     payment_instructions = (
-        f"💳 **Для оплаты переведите {selected_price} тг на карту:**\n\n"
-        f"`{PAY_CARD_NUMBER}`\n"
-        f"(нажмите что бы скопировать)\n" 
-        f"🏦 **Банк:** {BANK_NAME}\n\n"
+        f"💳 **Для оплаты переведите {selected_price} тг на одну из следующих карт:**\n\n"
+        f"{payment_cards_info}\n" # Вставляем информацию о картах
         f"**Важно:** После перевода, пожалуйста, **пришлите скриншот или PDF-файл чека** в этот чат. "
         f"Администратор проверит ваш платеж и активирует подписку."
     )
@@ -247,6 +250,7 @@ async def send_payment_instructions(callback: CallbackQuery, state: FSMContext):
         parse_mode="Markdown"
     )
     await state.set_state(UserSubscription.waiting_for_payment_proof)
+    await state.update_data(selected_price_id_for_purchase=selected_price_id)
 
 
 @buy_subscription_router.callback_query(UserSubscription.confirming_purchase, F.data == "cancel_payment")

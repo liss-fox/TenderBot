@@ -6,11 +6,13 @@ from aiogram.fsm.context import FSMContext
 from aiogram.exceptions import TelegramBadRequest
 from datetime import datetime
 from db import approve_user, delete_user_by_id, get_user_by_db_id, get_all_users, get_user_name_by_telegram_id, \
-    get_all_keywords,get_all_subscriptions_data, get_subscription_types_for_admin, get_prices_for_subscription_type, \
-    update_subscription_price 
+    get_all_keywords,get_all_subscriptions_data, update_subscription_price 
 from db import get_user_info_by_internal_id
-from keyboards import get_menu, generate_users_keyboard, get_admin_price_menu_keyboard, \
-    get_subscription_types_keyboard, get_subscription_durations_keyboard, get_confirmation_keyboard
+from keyboards import (
+    get_menu, 
+    generate_users_keyboard,
+    get_payment_cards_list_keyboard
+)
 from db_subscriptions import (
     add_user_subscription,  
     delete_pending_operation,
@@ -18,11 +20,15 @@ from db_subscriptions import (
     get_user_subscription_info,
     get_subscription_price_details,
     get_active_user_subscription,
-    deactivate_user_subscription
+    deactivate_user_subscription,
+    get_all_active_subscriptions_for_admin
+)
+from db_payment_cards import (
+    get_all_active_payment_cards
 )
 from utils.subscription_utils import activate_subscription_change_for_user
 from config import ADMIN_IDS
-from states import PriceEditing
+from states import CardManagementStates
 from logger import log
 
 
@@ -190,223 +196,7 @@ async def send_all_keywords(message: types.Message):
 
     await message.answer(f"🗝️ Активные ключевые слова:\n\n{text}")
 
-@admin_router.message(F.text == "💰 Цены")
-@admin_router.callback_query(F.data == "admin_prices_menu")
-async def show_admin_price_menu(update: Message | CallbackQuery, state: FSMContext):
-    if isinstance(update, Message):
-        chat_id = update.chat.id
-        message = update
-    else: # It's a CallbackQuery
-        await update.answer() # Answer the callback query to remove the loading spinner
-        chat_id = update.message.chat.id
-        message = update.message # Get the message object from the callback query
 
-    sent_message = await message.answer("Выберите действие:", reply_markup=get_admin_price_menu_keyboard())
-    await state.update_data(current_admin_menu_message_id=sent_message.message_id)
-
-@admin_router.callback_query(F.data == "show_all_prices")
-async def show_all_subscriptions_for_admin_callback(callback: CallbackQuery):
-    await callback.answer()
-    subscriptions_data = await get_all_subscriptions_data()
-
-    if not subscriptions_data:
-        await callback.message.answer("В базе данных пока нет информации о подписках.")
-        return
-
-    response_message = "📊 **Доступные Подписки и Цены:**\n\n"
-    current_subscription_name = None
-
-    for row in subscriptions_data:
-        if row['subscription_name'] != current_subscription_name:
-            if current_subscription_name is not None:
-                response_message += "\n"
-            response_message += f"✨ **{row['subscription_name']}**\n"
-            response_message += f"   _Описание:_ {row['subscription_description']}\n"
-            response_message += f"   _Лимит слов:_ {row['word_limit']}\n"
-            current_subscription_name = row['subscription_name']
-
-        display_price = f"{row['price']} тг"
-
-        response_message += (
-            f"   - Срок: {row['duration_days']} дней | Цена: {display_price}\n"
-        )
-
-    await callback.message.answer(response_message, parse_mode="Markdown")
-
-# --- Начать процесс редактирования цен (шаг 1: выбор типа подписки) ---
-@admin_router.callback_query(F.data == "edit_prices_start")
-async def choose_subscription_type(callback: CallbackQuery, state: FSMContext):
-    await callback.answer()
-    types = get_subscription_types_for_admin()
-
-    if not types:
-        await callback.message.edit_text("Типы подписок не найдены.", reply_markup=None) 
-        await state.clear()
-        return
-
-    keyboard = get_subscription_types_keyboard(types)
-
-    await callback.message.edit_text(
-        "Выберите тип подписки для редактирования:",
-        reply_markup=keyboard
-    )
-
-    await state.update_data(current_message_id=callback.message.message_id)
-    await state.set_state(PriceEditing.choosing_subscription_type)
-
-
-# --- Выбор срока подписки (шаг 2) ---
-@admin_router.callback_query(PriceEditing.choosing_subscription_type, F.data.startswith("edit_sub_type:"))
-async def choose_duration(callback: CallbackQuery, state: FSMContext):
-    await callback.answer()
-    subscription_type_id = int(callback.data.split(":")[1])
-
-    selected_type_data = next((t for t in get_subscription_types_for_admin() if t['id'] == subscription_type_id), None)
-    if not selected_type_data:
-        await callback.message.edit_text("Ошибка: Тип подписки не найден.", reply_markup=None)
-        await state.clear()
-        return
-
-    prices = get_prices_for_subscription_type(subscription_type_id)
-
-    if not prices:
-        await callback.message.edit_text(
-            f"Для подписки '{selected_type_data['name']}' нет ценовых предложений.",
-            reply_markup=None #
-        )
-        await state.clear()
-
-        types = get_subscription_types_for_admin()
-        keyboard = get_subscription_types_keyboard(types)
-        await callback.message.answer(
-            "Пожалуйста, выберите другой тип подписки или отмените действие:",
-            reply_markup=keyboard
-        )
-        await state.set_state(PriceEditing.choosing_subscription_type) 
-        return
-
-    keyboard = get_subscription_durations_keyboard(prices, selected_type_data['name'])
-    await callback.message.edit_text(
-        f"Выберите срок для '{selected_type_data['name']}':",
-        reply_markup=keyboard
-    )
-    await state.update_data(selected_subscription_type_id=subscription_type_id)
-    await state.update_data(prev_callback_data="edit_prices_start")
-    await state.set_state(PriceEditing.choosing_duration)
-
-
-# --- Ввод новой цены (шаг 3) ---
-@admin_router.callback_query(PriceEditing.choosing_duration, F.data.startswith("edit_price:"))
-async def ask_for_new_price(callback: CallbackQuery, state: FSMContext):
-    await callback.answer()
-    price_id = int(callback.data.split(":")[1])
-
-    data = await state.get_data()
-    selected_subscription_type_id = data.get('selected_subscription_type_id')
-
-    prices = get_prices_for_subscription_type(selected_subscription_type_id)
-    selected_price_item = next((p for p in prices if p['id'] == price_id), None)
-
-    if not selected_price_item:
-        await callback.message.edit_text("Ошибка: Ценовое предложение не найдено.", reply_markup=None)
-        await state.clear()
-        return
-
-    await state.update_data(
-        editing_price_id=price_id,
-        old_price_value=selected_price_item['price'],
-        duration_days=selected_price_item['duration_days']
-    )
-
-    await callback.message.edit_text(
-        f"Текущая цена для {selected_price_item['duration_days']} дней: "
-        f"**{selected_price_item['price']} TG**\n\n"
-        "Введите новую цену (только целое число):",
-        parse_mode="Markdown",
-        reply_markup=None 
-    )
-
-    await state.update_data(prev_callback_data=f"edit_sub_type:{selected_subscription_type_id}")
-    await state.set_state(PriceEditing.entering_new_price)
-
-
-# --- Обработка ввода новой цены (шаг 4) ---
-@admin_router.message(PriceEditing.entering_new_price)
-async def process_new_price_input(message: Message, state: FSMContext):
-    try:
-        new_price = int(message.text)
-        if new_price < 0:
-            await message.answer("Цена не может быть отрицательной. Пожалуйста, введите положительное целое число.")
-            return
-    except ValueError:
-        await message.answer("Неверный формат. Пожалуйста, введите только целое число для новой цены.")
-        return
-
-    data = await state.get_data()
-    old_price_value = data['old_price_value']
-    duration_days = data['duration_days']
-
-    await state.update_data(new_price_value=new_price)
-
-    confirmation_keyboard = get_confirmation_keyboard()
-
-    sent_message = await message.answer(
-        f"Подтвердите изменение цены для {duration_days} дней:\n"
-        f"Старая цена: **{old_price_value} TG**\n"
-        f"Новая цена: **{new_price} TG**\n",
-        reply_markup=confirmation_keyboard,
-        parse_mode="Markdown"
-    )
-    await state.update_data(current_message_id=sent_message.message_id)
-    await state.set_state(PriceEditing.confirming_price_change)
-
-
-# --- Подтверждение или отмена (шаг 5) ---
-@admin_router.callback_query(PriceEditing.confirming_price_change, F.data.in_({"confirm_price_change", "cancel_price_change"}))
-async def handle_price_confirmation(callback: CallbackQuery, state: FSMContext):
-    await callback.answer()
-    data = await state.get_data()
-    message_to_edit_id = data.get('current_message_id') # Получаем ID сообщения для редактирования
-
-    if callback.data == "confirm_price_change":
-        price_id = data['editing_price_id']
-        new_price = data['new_price_value']
-        duration_days = data['duration_days']
-
-        try:
-            if update_subscription_price(price_id, new_price):
-                text = f"Цена для {duration_days} дней успешно обновлена на **{new_price} TG**."
-            else:
-                text = "Произошла ошибка при обновлении цены."
-            if message_to_edit_id:
-                await callback.bot.edit_message_text(
-                    chat_id=callback.message.chat.id,
-                    message_id=message_to_edit_id,
-                    text=text,
-                    parse_mode="Markdown",
-                    reply_markup=None # Убираем клавиатуру после действия
-                )
-            else:
-                await callback.message.answer(text, parse_mode="Markdown") # Ответ, если не удалось отредактировать
-        except TelegramBadRequest:
-            await callback.message.answer(text, parse_mode="Markdown") # Если сообщение не изменилось или старое
-    else: # Отмена
-        text = "Изменение цены отменено."
-        try:
-            if message_to_edit_id:
-                await callback.bot.edit_message_text(
-                    chat_id=callback.message.chat.id,
-                    message_id=message_to_edit_id,
-                    text=text,
-                    reply_markup=None
-                )
-            else:
-                await callback.message.answer(text)
-        except TelegramBadRequest:
-             await callback.message.answer(text)
-
-    await callback.message.answer("Операция завершена. Выберите следующее действие:", reply_markup=get_admin_price_menu_keyboard())
-    await state.clear()
 
 
 #########
@@ -663,5 +453,53 @@ async def handle_decline_operation(callback: CallbackQuery, bot: Bot):
             )
     except TelegramBadRequest as e:
         log(f"WARNING: Could not edit admin message {callback.message.message_id} after {operation_type} decline: {e}", level="warning")
+
+###########################################
+
+@admin_router.message(F.text == "✉️ Подписки", F.from_user.id.in_(ADMIN_IDS))
+async def show_active_subscriptions_for_admin(message: Message, state: FSMContext):
+    admin_id = message.from_user.id
+    log(f"INFO: Админ {admin_id} запросил список активных подписок.", level="info")
+
+    active_subscriptions = await get_all_active_subscriptions_for_admin()
+
+    if not active_subscriptions:
+        await message.answer("ℹ️ В данный момент нет активных подписок.")
+        log(f"INFO: Нет активных подписок для отображения для админа {admin_id}.", level="info")
+        return
+
+    response_parts = ["📊 **Активные Подписки:**"]
+    
+    for sub in active_subscriptions:
+        user_info = ""
+        if sub.get('user_username'):
+            user_info = f"@{sub['user_username']}"
+        elif sub.get('user_first_name') or sub.get('user_last_name'):
+            user_info = f"{sub.get('user_first_name', '')} {sub.get('user_last_name', '')}".strip()
+        
+        # Если username и имя отсутствуют, используем Telegram ID
+        if not user_info:
+            user_info = f"ID: {sub['user_telegram_id']}"
+        else:
+            user_info += f" (ID: {sub['user_telegram_id']})" # Добавляем ID в скобках
+
+        end_date_obj = datetime.fromisoformat(sub['end_date'])
+        
+        response_parts.append(
+            f"\n👤 **{user_info}**\n"
+            f"✨ **{sub['subscription_type_name']}** ({sub['word_limit']} слов)\n"
+            f"🗓 До: **{end_date_obj.strftime('%d.%m.%Y %H:%M')}**\n" 
+            f"💰 {int(sub['bought_price_amount'])} тг ({sub['bought_duration_days']} дней.)"
+        )
+    
+    final_response_text = "\n".join(response_parts)
+
+    await message.answer(final_response_text, parse_mode="Markdown")
+    log(f"INFO: Админу {admin_id} отправлен список из {len(active_subscriptions)} активных подписок.", level="info")
+
+
+###########################################
+
+
 
 

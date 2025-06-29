@@ -10,6 +10,7 @@ from aiogram.exceptions import TelegramBadRequest
 from bot_instance import bot
 from logger import log
 from config import ADMIN_IDS
+from states import SupportStates
 
 from keyboards import filter_options_keyboard, keyword_filter_menu, user_filters_keyboard, \
     get_matches_keyboard, favorites_keyboard, get_region_filter_keyboard
@@ -86,7 +87,7 @@ async def handle_keyword_filter(callback: CallbackQuery, state: FSMContext):
         return
 
     # Получаем данные фильтра
-    filter_entry = get_filter_by_id(filter_id)
+    filter_entry = await get_filter_by_id(filter_id)
     if not filter_entry:
         await callback.message.answer("⚠️ Ошибка: фильтр не найден в базе данных.")
         await state.clear()
@@ -120,7 +121,7 @@ async def ask_keywords_to_delete(callback: CallbackQuery, state: FSMContext):
     )
     await state.set_state(FilterStates.keywords_removing)
 
-@user_router.message(StateFilter(FilterStates.keywords_adding, FilterStates.keywords_removing))
+@user_router.message(StateFilter(FilterStates.keywords_adding))
 async def update_keywords(message: Message, state: FSMContext, bot: bot):
     user_telegram_id = message.from_user.id
     internal_user_id = await get_internal_user_id_from_telegram_id_db(user_telegram_id)
@@ -264,11 +265,75 @@ async def update_keywords(message: Message, state: FSMContext, bot: bot):
         parse_mode="HTML"
     )
     
+    await state.clear()
     log(f"DEBUG: update_keywords: Вызов find_and_show_initial_matches для user_telegram_id: {user_telegram_id}, filter_id: {filter_id}", level="debug")
     await find_and_show_initial_matches(bot, user_telegram_id, filter_id, new_keywords_raw)
-    await state.clear()
     log(f"DEBUG: update_keywords: Обработка завершена для Telegram ID: {user_telegram_id}", level="debug")
 
+
+@user_router.message(StateFilter(FilterStates.keywords_removing))
+async def remove_keywords_handler(message: Message, state: FSMContext):
+    user_telegram_id = message.from_user.id
+    raw_input = message.text.strip()
+    keywords_to_remove_raw = [kw.strip().lower() for kw in re.split(r"[,.]", raw_input) if kw.strip()]
+
+    log(f"DEBUG: remove_keywords_handler: Начало обработки для Telegram ID: {user_telegram_id}", level="debug")
+    log(f"DEBUG: remove_keywords_handler: Полученные ключевые слова для удаления (сырые): {keywords_to_remove_raw}", level="debug")
+
+    if not keywords_to_remove_raw:
+        await message.answer("❗ Вы не ввели ни одного ключевого слова для удаления.")
+        log(f"INFO: remove_keywords_handler: Пользователь {user_telegram_id} не ввел ключевых слов для удаления.", level="info")
+        await state.clear()
+        return
+
+    state_data = await state.get_data()
+    filter_id = state_data.get("filter_id")
+    
+    log(f"DEBUG: remove_keywords_handler: Filter ID из state: {filter_id}", level="debug")
+
+    if not filter_id:
+        await message.answer("⚠️ Ошибка: не удалось определить активный фильтр для удаления слов. Пожалуйста, попробуйте снова.")
+        await state.clear()
+        log(f"ERROR: remove_keywords_handler: Не удалось получить filter_id для удаления слов для пользователя {user_telegram_id}. State cleared.", level="error")
+        return
+    
+    current_keywords_in_filter = await get_all_keyword_by_filter_id(filter_id)
+    current_keywords_set = {kw.lower() for kw in current_keywords_in_filter}
+
+    removed_count = 0
+    not_found_keywords = []
+    
+    for kw_to_remove in keywords_to_remove_raw:
+        if kw_to_remove in current_keywords_set:
+            await remove_keyword_from_filter(filter_id, kw_to_remove) # Вызываем асинхронную функцию
+            removed_count += 1
+        else:
+            not_found_keywords.append(kw_to_remove)
+            
+    response_messages = []
+    if removed_count > 0:
+        remaining_keywords = await get_all_keyword_by_filter_id(filter_id)
+        if remaining_keywords:
+            response_messages.append(
+                f"✅ Слова успешно удалены. Текущие ключевые слова в этом фильтре: <b>{', '.join(remaining_keywords)}</b>"
+            )
+        else:
+            response_messages.append("✅ Все ключевые слова из фильтра успешно удалены.")
+    else:
+        response_messages.append("ℹ️ Ни одно из введенных слов не было найдено в фильтре или уже было удалено.")
+        
+    if not_found_keywords:
+        response_messages.append(
+            f"❗ Следующие слова не были найдены в вашем фильтре: <b>{', '.join(not_found_keywords)}</b>"
+        )
+
+    await message.answer(
+        "\n\n".join(response_messages),
+        parse_mode="HTML"
+    )
+    
+    await state.clear() # Обязательно сбрасываем состояние
+    log(f"DEBUG: remove_keywords_handler: Обработка завершена для Telegram ID: {user_telegram_id}", level="debug")
 
 
 @user_router.callback_query(F.data.startswith("back_to_filters"))
@@ -325,7 +390,7 @@ async def show_user_filters(message: Message):
 @user_router.callback_query(F.data.startswith("select_filter:"))
 async def select_filter_callback(callback: CallbackQuery, state: FSMContext):
     filter_id = int(callback.data.split(":")[1])
-    filter = get_filter_by_id(filter_id)
+    filter = await get_filter_by_id(filter_id)
 
     if not filter:
         await callback.message.answer("⚠️ Ошибка: фильтр не найден.")
@@ -368,7 +433,7 @@ async def select_filter_callback(callback: CallbackQuery, state: FSMContext):
 @user_router.callback_query(F.data.startswith("edit_filter:"))
 async def edit_filter(callback: CallbackQuery, state: FSMContext):
     filter_id = int(callback.data.split(":")[1])
-    filter = get_filter_by_id(filter_id)
+    filter = await get_filter_by_id(filter_id)
 
     if not filter:
         await callback.message.answer("⚠️ Ошибка: фильтр не найден.")
@@ -448,7 +513,7 @@ async def show_match_details(callback: CallbackQuery):
         user_id = callback.from_user.id
 
         # Получаем данные фильтра для отображения имени
-        filter_data = get_filter_by_id(filter_id)
+        filter_data = await get_filter_by_id(filter_id)
         if not filter_data:
             await callback.answer("Фильтр не найден.", show_alert=True)
             return
@@ -801,8 +866,6 @@ async def handle_get_spec(callback: CallbackQuery, bot):
 
     except Exception as e:
         log(f"[SPEC] Ошибка при отправке спецификации для ID={tender_id}: {e}", level="error")
-        # Если произошла ошибка на этапе отправки или другом,
-        # помечаем текущий этап как ошибку и выводим общее сообщение
         current_stage = next((s for s_key, s in stages.items() if s["icon"] == "🔄"), None)
         if current_stage:
             current_stage_key = next((k for k, s in stages.items() if s["text"] == current_stage["text"]), None)

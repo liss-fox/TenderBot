@@ -1,6 +1,7 @@
 from typing import Optional
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
+from typing import Optional, Dict, List, Any, Callable
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config import USERS_PER_PAGE, ITEMS_PER_PAGE
 from db import get_shown_lots_by_filter_id, get_shown_announcements_by_filter_id, get_regions_for_filter
@@ -13,7 +14,8 @@ def get_menu():
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📂 Мои фильтры"), KeyboardButton(text="✨ Создать фильтр")],
-            [KeyboardButton(text="💰 Подписка") , KeyboardButton(text="📜 Избранные объявления")]
+            [KeyboardButton(text="💰 Подписка") , KeyboardButton(text="📜 Избранные объявления")],
+            #[KeyboardButton(text="✉️ Связь с поддержкой")]
         ],
         resize_keyboard=True,
         one_time_keyboard=False,
@@ -23,10 +25,11 @@ def get_menu():
 def admin_menu():
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="📜 Логи")],
-            [KeyboardButton(text="💰 Цены"), KeyboardButton(text="🗝️ Ключевые слова")],
+            #[KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="✉️ Подписки")],
+            [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="💳 Карты")],
+            [KeyboardButton(text="⚙️ Настройка тарифов"), KeyboardButton(text="🗝️ Ключевые слова")],
             [KeyboardButton(text="📂 Мои фильтры"), KeyboardButton(text="✨ Создать фильтр")],
-            [KeyboardButton(text="📜 Избранные объявления")]
+            [KeyboardButton(text="📜 Избранные объявления"), KeyboardButton(text="📜 Логи")],
         ],
         resize_keyboard=True,
         one_time_keyboard=False,
@@ -212,17 +215,22 @@ def get_admin_price_menu_keyboard() -> InlineKeyboardMarkup:
     """Возвращает клавиатуру для меню цен админа."""
     keyboard_buttons = [
         [InlineKeyboardButton(text="📊 Показать все подписки", callback_data="show_all_prices")],
-        [InlineKeyboardButton(text="✏️ Редактировать цены", callback_data="edit_prices_start")]
+        [InlineKeyboardButton(text="💰 Редактировать цены", callback_data="edit_prices_start")],
+        [InlineKeyboardButton(text="✏️ Редактировать лимиты", callback_data="edit_words_count_start")],
     ]
     return InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
 
-def get_subscription_types_keyboard(subscription_types: list[dict]) -> InlineKeyboardMarkup:
-    keyboard_buttons = []
+def get_subscription_types_keyboard(subscription_types: list[dict], prefix: str = "edit_sub_type") -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
     for sub_type in subscription_types:
-        keyboard_buttons.append([InlineKeyboardButton(text=sub_type['name'], callback_data=f"edit_sub_type:{sub_type['id']}")])
-    
-    keyboard_buttons.append([InlineKeyboardButton(text="↩️ Назад", callback_data="admin_prices_menu")])
-    return InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+        builder.button(
+            text=f"{sub_type['name']} (лимит: {sub_type['word_limit']})",
+            callback_data=f"{prefix}:{sub_type['id']}"
+        )
+    builder.button(text="⬅️ Назад", callback_data="admin_prices_menu")
+    builder.adjust(1)
+    return builder.as_markup()
+
 
 def get_subscription_durations_keyboard(prices: list[dict], selected_type_name: str) -> InlineKeyboardMarkup:
     keyboard_buttons = []
@@ -333,3 +341,38 @@ def get_trial_upgrade_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="💰 Приобрести платную подписку", callback_data="buy_paid_subscription")],
         [get_back_to_subscription_menu_keyboard().inline_keyboard[0][0]]
     ])
+
+
+###################################33
+
+def get_payment_cards_list_keyboard(cards: List[Dict[str, Any]]) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+
+    if cards:
+        for card in cards:
+            builder.button(
+                text=f"🏦 {card['bank_name']} | 💳 {card['card_number'][-4:]}", # Показываем последние 4 цифры
+                callback_data=f"view_card_details:{card['id']}" # Для просмотра деталей карты
+            )
+    
+    # Кнопки действий (добавить, назад)
+    builder.row(InlineKeyboardButton(text="➕ Добавить новую карту", callback_data="add_new_card_start"))
+    
+    builder.adjust(1) # Все кнопки в один столбец
+    return builder.as_markup()
+
+
+def get_card_details_keyboard(card_id: int) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🗑️ Удалить карту", callback_data=f"delete_card_confirm:{card_id}")
+    builder.button(text="⬅️ Назад к списку карт", callback_data="admin_cards_menu")
+    builder.adjust(1)
+    return builder.as_markup()
+
+# Добавьте или убедитесь, что у вас есть get_confirmation_keyboard, если она используется для подтверждения удаления
+def get_confirmation_keyboard() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✅ Подтвердить", callback_data="confirm_action")
+    builder.button(text="❌ Отменить", callback_data="cancel_action")
+    builder.adjust(2)
+    return builder.as_markup()

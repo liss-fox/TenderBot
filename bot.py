@@ -17,6 +17,9 @@ from db import is_user_approved, is_user_submit
 from handlers.register import register_router
 from handlers.admin import admin_router
 from handlers.user_main import user_router
+from handlers.support import support_router
+from handlers.admin_tariffs import admin_tariffs_router
+from handlers.admin_cards import admin_cards_router
 from handlers.subscriptions.buy_subscription import buy_subscription_router
 from handlers.subscriptions.change_subscription import change_subscription_router
 from handlers.subscriptions.renew_subscription import renew_subscription_router
@@ -35,6 +38,9 @@ router = Router()
 dp.include_router(register_router)
 dp.include_router(admin_router)
 dp.include_router(user_router)
+dp.include_router(support_router)
+dp.include_router(admin_tariffs_router)
+dp.include_router(admin_cards_router)
 dp.include_router(buy_subscription_router)
 dp.include_router(change_subscription_router)
 dp.include_router(renew_subscription_router)
