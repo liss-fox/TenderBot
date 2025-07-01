@@ -2,7 +2,8 @@ from aiogram import Router, F, Bot
 from aiogram.types import CallbackQuery, Message
 from aiogram.fsm.context import FSMContext
 from datetime import datetime
-from config import PAY_CARD_NUMBER, BANK_NAME
+from aiogram.exceptions import TelegramBadRequest
+
 
 from db_subscriptions import (
     get_active_user_subscription,
@@ -22,7 +23,8 @@ from db_payment_cards import (
 )
 from keyboards import (
     get_change_subscription_options_keyboard,
-    get_change_purchase_confirmation_keyboard
+    get_change_purchase_confirmation_keyboard,
+    get_change_no_surcharge_confirmation_keyboard
 )
 from utils.subscription_utils import (
     calculate_change_offer_details,
@@ -52,16 +54,15 @@ async def change_subscription_plan_handler(callback_query: CallbackQuery, state:
         await inform_trial_user_about_upgrade(callback_query, state)
         return
 
-    value_of_remaining_subscription = calculate_remaining_value_of_current_subscription(current_subscription)
-    if value_of_remaining_subscription == 0:
-        await callback_query.message.answer("Не удалось рассчитать оставшуюся стоимость вашей подписки. Пожалуйста, попробуйте позже или обратитесь в поддержку.")
-        return
-
-
     daily_costs_map = await get_base_daily_costs_for_subscription_types()
     if not daily_costs_map:
         log("ERROR: Не удалось загрузить базовые стоимости дня для подписок.", level="error")
         await callback_query.message.answer("Произошла ошибка при загрузке информации о тарифах. Попробуйте позже.")
+        return
+
+    value_of_remaining_subscription = calculate_remaining_value_of_current_subscription(current_subscription, daily_costs_map)
+    if value_of_remaining_subscription == 0:
+        await callback_query.message.answer("Не удалось рассчитать оставшуюся стоимость вашей подписки. Пожалуйста, попробуйте позже или обратитесь в поддержку.")
         return
 
     all_subscription_types_and_prices = await get_all_subscription_prices_with_types()
@@ -135,7 +136,14 @@ async def confirm_change_subscription_selection_handler(callback: CallbackQuery,
         log(f"WARNING: confirm_change_subscription_selection_handler: No active subscription for user {internal_user_id}", level="warning")
         return
 
-    value_of_remaining_subscription = calculate_remaining_value_of_current_subscription(current_subscription)
+    daily_costs_map = await get_base_daily_costs_for_subscription_types()
+    if not daily_costs_map:
+        log(f"ERROR: Не удалось получить базовые ежедневные стоимости подписок для расчета смены.", level="error")
+        await callback.message.answer("Произошла ошибка при расчете предложения. Пожалуйста, попробуйте позже.", show_alert=True)
+        await state.clear()
+        return
+
+    value_of_remaining_subscription = calculate_remaining_value_of_current_subscription(current_subscription, daily_costs_map)
     if value_of_remaining_subscription == 0 and current_subscription.get('is_active', 0) == 1:
         log(f"ERROR: Оставшаяся стоимость подписки ID {current_subscription.get('id')} равна 0, но подписка активна для user {internal_user_id}.", level="error")
         await callback.message.answer("Не удалось рассчитать оставшуюся стоимость вашей подписки. Пожалуйста, попробуйте позже или обратитесь в поддержку.", show_alert=True)
@@ -148,13 +156,6 @@ async def confirm_change_subscription_selection_handler(callback: CallbackQuery,
         log(f"ERROR: confirm_change_subscription_selection_handler: Selected price details not found for ID {selected_base_price_id}", level="error")
         return
     
-    daily_costs_map = await get_base_daily_costs_for_subscription_types()
-    if not daily_costs_map:
-        log(f"ERROR: Не удалось получить базовые ежедневные стоимости подписок для расчета смены.", level="error")
-        await callback.message.answer("Произошла ошибка при расчете предложения. Пожалуйста, попробуйте позже.", show_alert=True)
-        await state.clear()
-        return
-
     offer_details = calculate_change_offer_details(
         value_of_remaining_subscription=value_of_remaining_subscription,
         target_price_details=selected_price_details,
@@ -186,16 +187,20 @@ async def confirm_change_subscription_selection_handler(callback: CallbackQuery,
 
 
     if surcharge_amount <= 0:
-        log(f"INFO: confirm_change_subscription_selection_handler: Change subscription for user_id={internal_user_id} to {selected_price_details['subscription_name']} ({calculated_duration_days} days) without surcharge. Activating directly.", level="info")
+        log(f"INFO: confirm_change_subscription_selection_handler: Change subscription for user_id={internal_user_id} to {selected_price_details['subscription_name']} ({calculated_duration_days} days) without surcharge. Requesting confirmation.", level="info")
         
-        success = await activate_subscription_change_for_user(internal_user_id, bot)
+        confirmation_text = (
+            f"Вы выбрали смену подписки на тариф:\n"
+            f"🧾 **{selected_price_details['subscription_name']}** — {calculated_duration_days} дней\n"
+            f"📊 Лимит ключевых слов: {selected_price_details['word_limit']}\n"
+            f"💰 Доплата: **0 тг** (без доплаты)\n\n"
+            f"Подтвердите смену тарифа:"
+        )
         
-        if not success:
-            await callback.message.answer("Произошла ошибка при активации новой подписки. Пожалуйста, свяжитесь с поддержкой.")
-            log(f"ERROR: confirm_change_subscription_selection_handler: Failed to activate subscription directly for user {internal_user_id}.", level="error")
-        
-        await state.clear()
-        return
+        confirmation_keyboard = get_change_no_surcharge_confirmation_keyboard()
+
+        await callback.message.answer(confirmation_text, reply_markup=confirmation_keyboard, parse_mode="Markdown")
+        await state.set_state(UserSubscription.confirming_change_purchase) # Переводим в состояние ожидания подтверждения
 
     else:
         log(f"INFO: confirm_change_subscription_selection_handler: Change subscription for user_id={internal_user_id} to {selected_price_details['subscription_name']} ({calculated_duration_days} days) requires surcharge {surcharge_amount} tg. Proceeding to payment.", level="info")
@@ -310,4 +315,27 @@ async def receive_change_payment_proof_handler(message: Message, state: FSMConte
     )
 
     await message.answer("✅ Ваш чек на смену подписки отправлен на проверку администратору. Ожидайте подтверждения!")
+    await state.clear()
+
+@change_subscription_router.callback_query(UserSubscription.confirming_change_purchase, F.data == "confirm_change_no_surcharge")
+async def process_change_no_surcharge_confirmation(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    await callback.answer()
+    user_telegram_id = callback.from_user.id
+    internal_user_id = (await state.get_data()).get('internal_user_id')
+
+    success = await activate_subscription_change_for_user(internal_user_id, bot) # Передаем bot
+
+    response_text = ""
+    if success:
+        response_text = "✅ **Ваш тариф успешно изменен!**"
+        log(f"INFO: Пользователь {user_telegram_id} успешно сменил тариф без доплаты.", level="info")
+    else:
+        response_text = "❌ Произошла ошибка при смене тарифа. Пожалуйста, свяжитесь с поддержкой."
+        log(f"ERROR: Пользователь {user_telegram_id} не смог сменить тариф без доплаты.", level="error")
+
+    try:
+        await callback.message.edit_text(response_text, reply_markup=None, parse_mode="Markdown")
+    except TelegramBadRequest:
+        await callback.message.answer(response_text, parse_mode="Markdown")
+
     await state.clear()

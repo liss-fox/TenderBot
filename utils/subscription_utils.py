@@ -181,14 +181,23 @@ async def activate_subscription_change_for_user(internal_user_id: int, bot: Bot)
 
 
 
-def calculate_remaining_value_of_current_subscription(current_subscription: Dict) -> float:
+def calculate_remaining_value_of_current_subscription(
+    current_subscription: Dict,
+    daily_costs_map: Dict[int, float]
+) -> float:
     bought_price = current_subscription.get('bought_price_amount')
     bought_duration = current_subscription.get('bought_duration_days')
     end_date_str = current_subscription.get('end_date')
+    subscription_type_id = current_subscription.get('subscription_type_id')
 
     if not all([bought_price, bought_duration, end_date_str]):
         # Логируем ошибку, если необходимые данные отсутствуют
         log(f"ERROR: Неполные данные для расчета оставшейся стоимости текущей подписки: {current_subscription}", level="error")
+        return 0.0
+    
+    actual_daily_cost = daily_costs_map.get(subscription_type_id)
+    if actual_daily_cost is None or actual_daily_cost <= 0:
+        log(f"WARNING: Базовая стоимость дня для типа подписки ID {subscription_type_id} не найдена или равна нулю. Невозможно рассчитать оставшуюся стоимость.", level="warning")
         return 0.0
 
     try:
@@ -208,10 +217,10 @@ def calculate_remaining_value_of_current_subscription(current_subscription: Dict
         return 0.0
 
     # Фактическая стоимость одного дня для ЭТОЙ конкретной купленной подписки
-    actual_daily_cost = bought_price / bought_duration
-    
     value_of_remaining_subscription = remaining_days * actual_daily_cost
     
+    log(f"DEBUG: Calculated remaining value for sub {current_subscription.get('id')} (type {subscription_type_id}): {value_of_remaining_subscription:.2f} tg (from {remaining_days} days * {actual_daily_cost:.2f} tg/day)", level="debug")
+
     return value_of_remaining_subscription
 
 

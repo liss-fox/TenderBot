@@ -200,7 +200,7 @@ async def process_new_price_input(message: Message, state: FSMContext):
 
 
 # --- Подтверждение или отмена (шаг 5) ---
-@admin_tariffs_router.callback_query(PriceEditing.confirming_price_change, F.data.in_({"confirm_price_change", "cancel_price_change"}))
+@admin_tariffs_router.callback_query(PriceEditing.confirming_price_change, F.data.in_({"confirm_action", "cancel_action"}))
 async def handle_price_confirmation(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     data = await state.get_data()
@@ -343,7 +343,7 @@ async def process_new_word_limit_input(message: Message, state: FSMContext):
 
 
 # --- Шаг 4: Подтверждение или отмена изменения лимита слов ---
-@admin_tariffs_router.callback_query(WordLimitEditing.confirming_word_limit_change, F.data.in_({"confirm_price_change", "cancel_price_change"}), F.from_user.id.in_(ADMIN_IDS))
+@admin_tariffs_router.callback_query(WordLimitEditing.confirming_word_limit_change, F.data.in_({"confirm_action", "cancel_action"}), F.from_user.id.in_(ADMIN_IDS))
 async def handle_word_limit_confirmation(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     data = await state.get_data()

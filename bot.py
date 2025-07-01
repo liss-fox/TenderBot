@@ -71,8 +71,9 @@ async def main():
     scheduler = AsyncIOScheduler()
 
     scheduler.add_job(
-        run_subscription_deactivation_logic,
+        run_subscription_deactivation_logic, # Передаем саму функцию
         IntervalTrigger(hours=CHECK_ACTIVE_SUBSCRIPTIONS_INTERVAL),
+        args=(bot,), # Аргументы для функции передаются здесь
         name="Ежечасная деактивация подписок"
     )
 

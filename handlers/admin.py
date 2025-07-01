@@ -4,7 +4,7 @@ from aiogram.types import CallbackQuery, Message
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.fsm.context import FSMContext
 from aiogram.exceptions import TelegramBadRequest
-from datetime import datetime
+from datetime import datetime, timedelta
 from db import approve_user, delete_user_by_id, get_user_by_db_id, get_all_users, get_user_name_by_telegram_id, \
     get_all_keywords,get_all_subscriptions_data, update_subscription_price 
 from db import get_user_info_by_internal_id
@@ -274,23 +274,37 @@ async def handle_activate_operation(callback: CallbackQuery, bot: Bot):
 
                 if deactivation_successful:
                     # 2. Определяем start_date для новой подписки (конец старой или текущее время)
+                    new_start_date = datetime.now() # Дата начала новой подписки - всегда текущий момент
+
+                    renewal_term_days = price_details['duration_days']
+
                     try:
-                        current_end_date_obj = datetime.strptime(current_active_sub['end_date'], '%Y-%m-%dT%H:%M:%S.%f')
-                        # Новая подписка начинается сразу после окончания старой
-                        new_start_date = current_end_date_obj 
-                        # Если текущая дата уже позже даты окончания, начинаем с текущего момента
-                        if new_start_date < datetime.now():
-                             new_start_date = datetime.now()
+                        current_end_date_obj = datetime.fromisoformat(current_active_sub['end_date'])
                     except ValueError as e:
-                        log(f"WARNING: Не удалось распарсить end_date текущей подписки {current_active_sub['id']}: {e}. Используем текущее время как start_date для новой подписки.", level="warning")
-                        new_start_date = datetime.now()
+                        log(f"WARNING: Не удалось распарсить end_date текущей подписки {current_active_sub['id']}: {e}. Считаем ее истекшей для расчета end_date новой подписки.", level="warning")
+                        # Если не парсится, считаем, что она истекла и не влияет на продление от своей даты
+                        current_end_date_obj = datetime.now() 
+
+                    effective_start_for_renewal_calc = max(datetime.now(), current_end_date_obj)
+
+                    desired_final_end_date = effective_start_for_renewal_calc + timedelta(days=renewal_term_days)
+
+                    duration_delta_for_new_record = desired_final_end_date - new_start_date
+                    calculated_effective_duration_days = max(0, duration_delta_for_new_record.days + (1 if duration_delta_for_new_record.microseconds > 0 or duration_delta_for_new_record.seconds > 0 else 0))
+
+                    if calculated_effective_duration_days <= 0:
+                        log(f"ERROR: Рассчитанная эффективная длительность для новой записи продления составила 0 или меньше дней для user {internal_user_id}. Desired end date: {desired_final_end_date}, New start date: {new_start_date_for_new_record}", level="error")
+                        message_to_admin = f"⚠️ Ошибка: Рассчитанная длительность для продления равна 0. Проверьте логи для пользователя {internal_user_id}."
+                        await bot.send_message(chat_id=user_telegram_id, text="Произошла ошибка при расчете длительности продления. Пожалуйста, свяжитесь с администратором.")
+                        return activation_success, message_to_user, message_to_admin
 
                     # 3. Создаем новую запись подписки с operation_type='renewal'
                     new_subscription_id = await add_user_subscription(
                         internal_user_id,
                         pending_operation['target_subscription_price_id'],
                         operation_type='renewal',
-                        start_date=new_start_date # Передаем рассчитанную дату начала
+                        start_date=new_start_date, # Передаем рассчитанную дату начала
+                        effective_duration_days=calculated_effective_duration_days
                     )
 
                     if new_subscription_id:

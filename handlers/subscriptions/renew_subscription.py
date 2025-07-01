@@ -174,7 +174,7 @@ async def proceed_to_renewal_payment_handler(callback: CallbackQuery, state: FSM
         await callback.message.edit_text(
             payment_instructions,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_payment_renewal")] # Отдельный callback для отмены продления
+                [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_renewal")] # Отдельный callback для отмены продления
             ]),
             parse_mode="Markdown"
         )
@@ -183,13 +183,12 @@ async def proceed_to_renewal_payment_handler(callback: CallbackQuery, state: FSM
         await callback.message.answer(
             payment_instructions,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_payment_renewal")]
+                [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_renewal")]
             ]),
             parse_mode="Markdown"
         )
     
     await state.set_state(UserSubscription.waiting_for_renewal_payment_proof)
-    await state.update_data(selected_renewal_price_id=price_id)
 
 
 

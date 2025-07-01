@@ -261,8 +261,7 @@ async def get_active_user_subscription(conn: aiosqlite.Connection, user_id: int)
         end_date_obj = datetime.fromisoformat(end_date_str)
 
         if end_date_obj < datetime.now():
-            await deactivate_subscription_by_id(subscription_details['id'])
-            log(f"Подписка ID {subscription_details['id']} для пользователя {user_id} деактивирована 'на лету' (срок истек: {end_date_str}).", level="info")
+            log(f"Подписка ID {subscription_details['id']} для пользователя {user_id} подлежит деактивации. (срок истек: {end_date_str}).", level="info")
             return None
         else:
             return subscription_details

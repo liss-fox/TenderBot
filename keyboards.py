@@ -243,11 +243,11 @@ def get_subscription_durations_keyboard(prices: list[dict], selected_type_name: 
     return InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
 
 def get_confirmation_keyboard() -> InlineKeyboardMarkup:
-    keyboard_buttons = [
-        [InlineKeyboardButton(text="✅ Подтвердить", callback_data="confirm_price_change")],
-        [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_price_change")]
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✅ Подтвердить", callback_data="confirm_action")
+    builder.button(text="❌ Отменить", callback_data="cancel_action")
+    builder.adjust(2)
+    return builder.as_markup()
 
 ####
 
@@ -318,6 +318,12 @@ def get_change_purchase_confirmation_keyboard() -> InlineKeyboardMarkup:
     ]
     return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
+def get_change_no_surcharge_confirmation_keyboard() -> InlineKeyboardMarkup:
+    keyboard = [
+        [InlineKeyboardButton(text="✅ Подтвердить", callback_data="confirm_change_no_surcharge")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="change_cancel_purchase")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
 def get_renewal_prices_keyboard(prices: list[dict]) -> InlineKeyboardMarkup:
     buttons = []
@@ -369,10 +375,7 @@ def get_card_details_keyboard(card_id: int) -> InlineKeyboardMarkup:
     builder.adjust(1)
     return builder.as_markup()
 
-# Добавьте или убедитесь, что у вас есть get_confirmation_keyboard, если она используется для подтверждения удаления
-def get_confirmation_keyboard() -> InlineKeyboardMarkup:
-    builder = InlineKeyboardBuilder()
-    builder.button(text="✅ Подтвердить", callback_data="confirm_action")
-    builder.button(text="❌ Отменить", callback_data="cancel_action")
-    builder.adjust(2)
-    return builder.as_markup()
+def get_expired_subscription_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💰 Приобрести платную подписку", callback_data="buy_paid_subscription")]
+    ])

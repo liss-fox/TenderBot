@@ -3,6 +3,7 @@ from aiogram import Bot, F, types
 from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 from db import get_internal_user_id_from_telegram_id_db, get_user_info_by_internal_id, get_all_subscriptions_data
 from db_notifications import get_last_notification_time, log_notification_sent
+from keyboards import get_expired_subscription_keyboard
 from config import ADMIN_IDS, KEYWORD_LIMIT_NOTIFICATION_COOLDOWN_HOURS
 from logger import log
 from typing import Optional, Dict, Any, Union, List
@@ -258,3 +259,25 @@ async def send_prices_to_user(update: Message | CallbackQuery):
         response_text,
         parse_mode="Markdown"
     )
+
+async def send_subscription_expired_notification(bot: Bot, user_telegram_id: int):
+    log(f"INFO: Отправляю уведомление об истечении подписки пользователю {user_telegram_id}.", level="info")
+
+    text = (
+        "⚠️ **Ваша подписка истекла!**\n\n"
+        "К сожалению, срок действия вашей подписки завершился. "
+        "Для продолжения использования всех функций бота, пожалуйста, приобретите новую подписку."
+    )
+    
+    keyboard = get_expired_subscription_keyboard()
+
+    try:
+        await bot.send_message(
+            chat_id=user_telegram_id,
+            text=text,
+            parse_mode="Markdown",
+            reply_markup=keyboard
+        )
+        log(f"INFO: Уведомление об истечении подписки успешно отправлено пользователю {user_telegram_id}.", level="info")
+    except Exception as e:
+        log(f"ERROR: Не удалось отправить уведомление об истечении подписки пользователю {user_telegram_id}: {e}", level="error")
