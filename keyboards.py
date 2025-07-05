@@ -15,7 +15,7 @@ def get_menu():
         keyboard=[
             [KeyboardButton(text="📂 Мои фильтры"), KeyboardButton(text="✨ Создать фильтр")],
             [KeyboardButton(text="💰 Подписка") , KeyboardButton(text="📜 Избранные объявления")],
-            #[KeyboardButton(text="✉️ Связь с поддержкой")]
+            [KeyboardButton(text="✉️ Связь с поддержкой")]
         ],
         resize_keyboard=True,
         one_time_keyboard=False,
@@ -25,11 +25,11 @@ def get_menu():
 def admin_menu():
     return ReplyKeyboardMarkup(
         keyboard=[
-            #[KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="✉️ Подписки")],
             [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="💳 Карты")],
             [KeyboardButton(text="⚙️ Настройка тарифов"), KeyboardButton(text="🗝️ Ключевые слова")],
             [KeyboardButton(text="📂 Мои фильтры"), KeyboardButton(text="✨ Создать фильтр")],
             [KeyboardButton(text="📜 Избранные объявления"), KeyboardButton(text="📜 Логи")],
+            [KeyboardButton(text="✉️ Подписки")]
         ],
         resize_keyboard=True,
         one_time_keyboard=False,
@@ -379,3 +379,15 @@ def get_expired_subscription_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💰 Приобрести платную подписку", callback_data="buy_paid_subscription")]
     ])
+
+def cancel_keyboard() -> InlineKeyboardMarkup:
+    buttons = [
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_and_exit_action")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+def admin_cancel_reply_keyboard(ticket_id: int) -> InlineKeyboardMarkup:
+    buttons = [
+        [InlineKeyboardButton(text="❌ Отмена ответа", callback_data=f"admin_cancel_reply:{ticket_id}")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)

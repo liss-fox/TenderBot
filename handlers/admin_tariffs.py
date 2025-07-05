@@ -206,7 +206,7 @@ async def handle_price_confirmation(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     message_to_edit_id = data.get('current_message_id') # Получаем ID сообщения для редактирования
 
-    if callback.data == "confirm_price_change":
+    if callback.data == "confirm_action":
         price_id = data['editing_price_id']
         new_price = data['new_price_value']
         duration_days = data['duration_days']

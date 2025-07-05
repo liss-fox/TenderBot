@@ -16,19 +16,34 @@ from db_support import (
 from db import (
     get_full_user_info_by_telegram_id
 )
+from keyboards import (
+    cancel_keyboard, 
+    admin_cancel_reply_keyboard
+)
 from states import AdminStates
 
 @support_router.message(F.text == "✉️ Связь с поддержкой")
 async def contact_admin_start(message: Message, state: FSMContext):
     user_telegram_id = message.from_user.id
-    log(f"INFO: Пользователь {user_telegram_id} инициировал связь с поддержкой.", level="info")
+    log(f"Пользователь {user_telegram_id} инициировал связь с поддержкой.", level="info")
     
     await message.answer(
         "📝 Пожалуйста, введите ваше сообщение для администратора. "
         "Опишите проблему или вопрос как можно подробнее.\n\n"
-        "Мы свяжемся с Вами в ближайшее время."
+        "Мы свяжемся с Вами в ближайшее время.",
+        reply_markup=cancel_keyboard()
     )
     await state.set_state(SupportStates.awaiting_admin_message)
+
+
+@support_router.callback_query(F.data == "cancel_and_exit_action", SupportStates.awaiting_admin_message)
+async def cancel_support_callback(callback_query: CallbackQuery, state: FSMContext):
+    user_telegram_id = callback_query.from_user.id
+    log(f"Пользователь {user_telegram_id} отменил связь с поддержкой через колбэк.", level="info")
+
+    await state.clear()
+    await callback_query.answer("Отправка сообщения отменена.")
+    await callback_query.message.edit_text("✅ Отправка сообщения отменена.")  
 
 
 @support_router.message(StateFilter(SupportStates.awaiting_admin_message))
@@ -121,11 +136,25 @@ async def admin_reply_callback(callback: CallbackQuery, state: FSMContext):
     await callback.message.answer(
         f"💬 Введите сообщение для пользователя `{ticket_info['user_telegram_id']}` (Тикет ID: `{ticket_id}`).\n\n"
         f"**Сообщение пользователя:**\n_{ticket_info['user_message_text']}_\n\n" # Показываем админу исходное сообщение
-        f"Бот перешлет ваш ответ напрямую этому пользователю.\n\n"
-        f"Чтобы отменить ответ, используйте команду /cancel."
-        , parse_mode="Markdown"
+        f"Бот перешлет ваш ответ напрямую этому пользователю."
+        , parse_mode="Markdown",
+        reply_markup=admin_cancel_reply_keyboard(ticket_id)
     )
     await callback.answer()
+
+@support_router.callback_query(F.data.startswith("admin_cancel_reply:"), AdminStates.awaiting_user_reply_message)
+async def admin_cancel_reply_callback(callback_query: CallbackQuery, state: FSMContext):
+    admin_telegram_id = callback_query.from_user.id
+
+    _, ticket_id_str = callback_query.data.split(":", 1)
+    ticket_id = int(ticket_id_str)
+
+    log(f"INFO: Админ {admin_telegram_id} отменил ответ на тикет {ticket_id} через колбэк.", level="info")
+    await update_support_ticket_status_and_reply(ticket_id, 'open', admin_telegram_id=admin_telegram_id)
+
+    await state.clear()
+    await callback_query.answer("Отправка ответа отменена.")
+    await callback_query.message.edit_text("✅ Отправка ответа пользователю отменена. Статус тикета возвращен на 'open'.")
 
 
 @support_router.message(StateFilter(AdminStates.awaiting_user_reply_message), F.from_user.id.in_(ADMIN_IDS))
