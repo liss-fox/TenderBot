@@ -12,6 +12,9 @@ BANK_NAME = "KASPI BANK"
 BASE_URL_LOTS = "https://ows.goszakup.gov.kz/v3/lots"
 BASE_URL_ANNOUNCEMENTS = "https://ows.goszakup.gov.kz/v3/trd-buy"
 BASE_URL_SITE = "https://goszakup.gov.kz/ru/announce/index"
+MITWORK_BASE_LOTS_URL = "https://eep.mitwork.kz/ru/publics/lots"
+MITWORK_BASE_BUYS_URL = "https://eep.mitwork.kz/ru/publics/buys"
+MITWORK_ANNOUNCEMENT_URL = "https://eep.mitwork.kz/ru/publics/buy"
 
 
 SEM_LIMIT = 5 # Кол-во запросов к сайту за раз
@@ -19,14 +22,19 @@ MAX_RETRIES = 3 # Кол-во попыток запросов к сайту
 RETRY_DELAY = 2  # Задержки между попытками
 
 TARGET_LOTS_COUNT = 2500  # Желаемое общее количество записей
-TARGET_ANNOUNCEMENTS_COUNT = 2500  # Желаемое общее количество записей
-BATCH_SIZE = 200            # Размер пакета для запросов к API
+GOSZAKUP_TARGET_ANNOUNCEMENTS_COUNT = 2500  # Желаемое общее количество записей
+GOSZAKUP_BATCH_SIZE = 200            # Размер пакета для запросов к API
 PRIMARY_IMPORT_THRESHOLD = 10  # Если в БД <10 записей — считаем, что это первичный импорт
 ID_CHECK_LIMIT = 1000 # Число для выборки из базы
 PAGES_TO_FETCH = 1 # Количество страниц получаемых по API для поддержания актуальности
-REQUEST_DELAY_SECONDS = 3  # задержка между запросами к API (в секундах)
+REQUEST_DELAY_SECONDS = 2  # задержка между запросами к API (в секундах)
 USERS_PER_PAGE = 5
 ITEMS_PER_PAGE = 7
+
+MITWORK_TARGET_ANNOUNCEMENTS_COUNT = 1000
+PAGES_TO_FETCH_MITWORK = 1
+ID_CHECK_LIMIT_MITWORK_ANNOUNCEMENTS = 250
+CONCURRENT_ANNOUNCEMENT_FETCHES = 3
 
 ENABLE_ENRICH_LOGS = False
 ENABLE_UPDATE_LOTS_LOGS = False

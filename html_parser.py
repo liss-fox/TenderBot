@@ -5,7 +5,7 @@ from config import BASE_URL_SITE, SEM_LIMIT, MAX_RETRIES, RETRY_DELAY, ENABLE_EN
 from db import save_tender_enrichment
 from regions_dict import REGION_CODES
 from bs4 import BeautifulSoup
-from filter import filter_new_lots, filter_new_announcements
+from filter import filter_new_lots, filter_new_announcements_goszakup
 from logger import log
 import tempfile
 
@@ -26,7 +26,7 @@ async def fetch_and_parse_lot_html(lot_id: int) -> tuple[str | None, str | None]
                     if resp.status == 200:
                         html = await resp.text()
                         if ENABLE_ENRICH_LOGS:
-                            log(f"[FETCH] Успешно получен HTML для ID={lot_id} (попытка {attempt})")
+                            log(f"[FETCH][GOSZAKUP] Успешно получен HTML для ID={lot_id} (попытка {attempt})")
 
                         region_code = extract_region_code_from_html(html)
                         signs = extract_signs_from_html(html)
@@ -35,9 +35,9 @@ async def fetch_and_parse_lot_html(lot_id: int) -> tuple[str | None, str | None]
                     else:
                         log(f"[FETCH] Ошибка HTTP {resp.status} для ID={lot_id} (попытка {attempt})", level="warning")
         except asyncio.TimeoutError:
-            log(f"[FETCH] Таймаут при запросе ID={lot_id} (попытка {attempt})", level="warning")
+            log(f"[FETCH][GOSZAKUP] Таймаут при запросе ID={lot_id} (попытка {attempt})", level="warning")
         except Exception as e:
-            log(f"[FETCH] Ошибка при запросе ID={lot_id}: {e} (попытка {attempt})", level="warning")
+            log(f"[FETCH][GOSZAKUP] Ошибка при запросе ID={lot_id}: {e} (попытка {attempt})", level="warning")
 
         if attempt < MAX_RETRIES:
             await asyncio.sleep(RETRY_DELAY * attempt)
@@ -176,7 +176,7 @@ async def process_html_enrichment_lots(lots: list[dict], bot):
 async def process_html_enrichment_announcements(new_items: list[dict], bot):
     enriched_lots = await enrich_lots_with_region(new_items, "announcement")
     save_tender_enrichment(enriched_lots, "announcement")
-    await filter_new_announcements(enriched_lots, bot)
+    await filter_new_announcements_goszakup(enriched_lots, bot)
 
 
 ########################################

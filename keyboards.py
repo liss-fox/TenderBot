@@ -4,7 +4,7 @@ from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
 from typing import Optional, Dict, List, Any, Callable
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config import USERS_PER_PAGE, ITEMS_PER_PAGE
-from db import get_shown_lots_by_filter_id, get_shown_announcements_by_filter_id, get_regions_for_filter
+from db import get_shown_lots_by_filter_id, get_regions_for_filter, get_shown_announcements_by_filter_id
 from datetime import datetime
 from regions_dict import REGION_CODES
 
@@ -39,11 +39,14 @@ def admin_menu():
 def filter_options_keyboard():
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="🔎 Ключевое слово", callback_data="filter_keyword")
+            InlineKeyboardButton(text="🔎 Ключевое слово", callback_data="filter_keyword"),
+            InlineKeyboardButton(text="🌍 Регион", callback_data="filter_region")
         ],
         [
-            InlineKeyboardButton(text="💰 Сумма", callback_data="filter_amount"),
-            InlineKeyboardButton(text="🌍 Регион", callback_data="filter_region")
+            #InlineKeyboardButton(text="💰 Сумма", callback_data="filter_amount"),
+        ],
+        [
+            InlineKeyboardButton(text="✅ Применить фильтр", callback_data="apply_filter")
         ]
     ])
     return keyboard
@@ -109,28 +112,25 @@ def user_filters_keyboard(filters: list[dict]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
 
 
-def get_matches_keyboard(user_id: int, filter_id: int, page: int = 1) -> InlineKeyboardMarkup:
-    lots = get_shown_lots_by_filter_id(user_id, filter_id)
-    announcements = get_shown_announcements_by_filter_id(user_id, filter_id)
-
-    matches = lots + announcements
+async def get_matches_keyboard(user_id: int, filter_id: int, page: int = 1) -> InlineKeyboardMarkup:
+    announcements = await get_shown_announcements_by_filter_id(user_id, filter_id)
 
     def parse_date(item):
         if isinstance(item['shown_at'], str):
             return datetime.fromisoformat(item['shown_at'])
         return item['shown_at']
 
-    matches.sort(key=parse_date, reverse=True)
+    announcements.sort(key=parse_date, reverse=True)
 
-    total_pages = (len(matches) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE
+    total_pages = (len(announcements) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE
 
     start = (page - 1) * ITEMS_PER_PAGE
     end = start + ITEMS_PER_PAGE
-    current_items = matches[start:end]
+    current_items = announcements[start:end]
 
     keyboard_buttons = []
     for item in current_items:
-        callback_data = f"show_match:{item['type']}:{item['id']}:{filter_id}:{page}"
+        callback_data = f"show_match:{item['announcement_id']}:{filter_id}:{page}:{item['source']}"
         keyboard_buttons.append([InlineKeyboardButton(text=item["title"], callback_data=callback_data)])
 
     def get_nav_callback_data(direction: str):
@@ -177,14 +177,14 @@ def favorites_keyboard(favorites: list[dict], page: int = 0) -> InlineKeyboardMa
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def get_region_filter_keyboard(filter_id: int, page: int = 0) -> InlineKeyboardMarkup:
+async def get_region_filter_keyboard(filter_id: int, page: int = 0) -> InlineKeyboardMarkup:
     region_items = list(REGION_CODES.items())
     total_pages = (len(region_items) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE
     start = page * ITEMS_PER_PAGE
     end = start + ITEMS_PER_PAGE
     current_page = region_items[start:end]
 
-    selected_region_codes = get_regions_for_filter(filter_id)
+    selected_region_codes = await get_regions_for_filter(filter_id)
 
     buttons = []
 
@@ -203,7 +203,6 @@ def get_region_filter_keyboard(filter_id: int, page: int = 0) -> InlineKeyboardM
     if nav_buttons:
         buttons.append(nav_buttons)
 
-    # Добавляем кнопку "К разделам"
     buttons.append([InlineKeyboardButton(text="↩️ К разделам", callback_data=f"back_to_filters:{filter_id}")])
 
     return InlineKeyboardMarkup(inline_keyboard=buttons)

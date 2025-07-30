@@ -41,6 +41,22 @@ async def handle_buy_paid_subscription(callback: CallbackQuery, state: FSMContex
     await callback.answer()
     await start_buy_subscription(callback, state) # Передаем callback, чтобы сохранить контекст
 
+@buy_subscription_router.callback_query(F.data == "activate_trial_from_reg")
+async def handle_activate_trial_from_registration(callback: CallbackQuery, state: FSMContext):
+    await callback.answer("Активация пробной подписки...")
+    telegram_user_id = callback.from_user.id
+    user_info = await get_full_user_info_by_telegram_id(telegram_user_id)
+    if not user_info:
+        log(f"ERROR: No user info found for telegram_user_id: {telegram_user_id} when activating trial from registration.", level="error")
+        await callback.message.edit_text("Произошла внутренняя ошибка. Пожалуйста, попробуйте позже.", reply_markup=get_back_to_subscription_menu_keyboard())
+        await state.clear()
+        return
+    internal_user_id = user_info['id']
+    await state.update_data(internal_user_id=internal_user_id) # Устанавливаем internal_user_id в состояние
+    
+    # Теперь вызываем существующую логику активации
+    await activate_trial_subscription(callback, state)
+
 async def start_buy_subscription(update: Message | CallbackQuery, state: FSMContext):
     if isinstance(update, CallbackQuery):
         await update.answer()

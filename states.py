@@ -4,7 +4,6 @@ class Registration(StatesGroup):
     first_name = State()
     last_name = State()
     phone = State()
-    comment = State()
 
 class PriceEditing(StatesGroup):
     choosing_subscription_type = State()

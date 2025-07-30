@@ -32,13 +32,6 @@ async def reg_last_name(message: Message, state: FSMContext):
 @register_router.message(Registration.phone)
 async def reg_phone(message: Message, state: FSMContext):
     await state.update_data(phone=message.text)
-    #запрашиваем комментарий
-    await message.answer("Оставьте комментарий (если есть):")
-    await state.set_state(Registration.comment)
-
-@register_router.message(Registration.comment)
-async def reg_comment(message: Message, state: FSMContext):
-    await state.update_data(comment=message.text)
 
     data = await state.get_data()
     telegram_id = message.from_user.id
@@ -47,28 +40,29 @@ async def reg_comment(message: Message, state: FSMContext):
         telegram_id=telegram_id,
         first_name=data["first_name"],
         last_name=data["last_name"],
-        phone=data["phone"],
-        comment=data["comment"]
+        phone=data["phone"]
     )
     
     await notify_admin(message.bot, data, telegram_id)
     
     # Сообщение о подписке и кнопка активации пробной
     await message.answer("✅ Спасибо! Вы успешно зарегистрированы.")
-    await message.answer(
+
+    text = (
         "ℹ️ **У вас еще нет активной подписки.**\n"
         "К сожалению, без подписки вы не сможете пользоваться основными функциями бота, такими как создание фильтров и получение уведомлений о новых объявлениях.\n\n"
         "🎁 Но у вас есть возможность **активировать бесплатную пробную подписку** прямо сейчас, чтобы оценить все возможности бота!\n\n"
-        "Нажмите кнопку ниже, чтобы начать пользоваться ботом."
+        "👇 Нажмите кнопку ниже, чтобы начать пользоваться ботом."
     )
 
     activate_trial_button = InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="🚀 Активировать пробную подписку", callback_data=f"activate_trial_{telegram_id}")
+            InlineKeyboardButton(text="🚀 Активировать пробную подписку", callback_data="activate_trial_from_reg")
         ]
     ])
-    await message.answer("👇", reply_markup=activate_trial_button) # Отправляем кнопку
-    
+
+    await message.answer(text, reply_markup=activate_trial_button, parse_mode="Markdown")
+
     await state.clear()
 
     

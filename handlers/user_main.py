@@ -40,7 +40,10 @@ from db_subscriptions import (
     get_active_user_subscription,
     get_subscription_type_info
 )
-
+from db_mitwork_parcer import (
+    get_mitwork_lots_by_announcement_id,
+    get_mitwork_announcement_by_id
+)
 from filter import find_and_show_initial_matches
 from html_parser import get_specification_file
 from regions_dict import REGION_CODES
@@ -224,14 +227,13 @@ async def update_keywords(message: Message, state: FSMContext, bot: bot):
     # --- 4. Выполняем массовую вставку в БД ---
     log(f"DEBUG: update_keywords: Вызов add_keywords_to_filter_batch для filter_id: {filter_id} со словами: {keywords_to_add_to_db}", level="debug")
     await add_keywords_to_filter_batch(filter_id, keywords_to_add_to_db) 
-    
+
     # --- 5. Формируем ответ пользователю ---
     response_messages = []
-    
+
     # Получаем финальное количество уникальных слов ПОСЛЕ всех операций
     final_unique_keyword_count = len(await get_user_unique_keywords_set(user_telegram_id))
     log(f"DEBUG: update_keywords: Финальное количество уникальных слов: {final_unique_keyword_count}", level="debug")
-
 
     if keywords_to_add_to_db:
         log(f"DEBUG: update_keywords: Получение всех слов для filter_id: {filter_id} для отображения.", level="debug")
@@ -240,34 +242,36 @@ async def update_keywords(message: Message, state: FSMContext, bot: bot):
             f"✅ Ключевые слова добавлены: <b>{', '.join(combined_keywords_in_filter)}</b>"
         )
         response_messages.append(f"Текущее количество уникальных слов в ваших фильтрах: {final_unique_keyword_count}/{word_limit}")
-    
+
     if failed_to_add_keywords:
         response_messages.append(
             f"❗ Не удалось добавить следующие слова из-за превышения лимита "
             f"({final_unique_keyword_count}/{word_limit}): <b>{', '.join(failed_to_add_keywords)}</b>. "
             f"Ваша подписка позволяет использовать до {word_limit} уникальных слов."
         )
-    
-    # Уточненная логика для сообщений
+
     if not keywords_to_add_to_db and not failed_to_add_keywords and new_keywords_raw:
-        # Это случай, когда все введенные слова уже были у пользователя и не требовали добавления
         response_messages.append("ℹ️ Все введенные вами слова уже присутствуют в ваших фильтрах.")
     elif not keywords_to_add_to_db and failed_to_add_keywords:
-        # Это случай, когда не было добавлено ни одного слова, но были те, что превысили лимит
-        # (это сообщение уже будет в failed_to_add_keywords)
         pass 
-    elif not response_messages: # Если совсем нет сообщений (крайне маловероятно, но как страховка)
-         response_messages.append("ℹ️ Операция завершена, но нет явного результата. Проверьте введенные слова и лимиты.")
-
+    elif not response_messages:
+        response_messages.append("ℹ️ Операция завершена, но нет явного результата. Проверьте введенные слова и лимиты.")
 
     await message.answer(
         "\n\n".join(response_messages),
         parse_mode="HTML"
     )
-    
-    await state.clear()
-    log(f"DEBUG: update_keywords: Вызов find_and_show_initial_matches для user_telegram_id: {user_telegram_id}, filter_id: {filter_id}", level="debug")
-    await find_and_show_initial_matches(bot, user_telegram_id, filter_id, new_keywords_raw)
+
+    region_codes = await get_regions_for_filter(filter_id)
+    region_names = [REGION_CODES.get(code, code) for code in region_codes]
+
+    await message.answer(
+        f"🔑 Ключевые слова: <b>{', '.join(await get_all_keyword_by_filter_id(filter_id))}</b>\n"
+        f"🌍 Регионы: <b>{', '.join(region_names) if region_names else '—'}</b>",
+        parse_mode="HTML",
+        reply_markup=filter_options_keyboard()
+    )
+
     log(f"DEBUG: update_keywords: Обработка завершена для Telegram ID: {user_telegram_id}", level="debug")
 
 
@@ -370,6 +374,29 @@ async def clear_keywords(callback: CallbackQuery, state: FSMContext):
     await state.set_state(FilterStates.filter_param_selection)
 
 
+@user_router.callback_query(F.data == "apply_filter")
+async def finalize_filter(callback: CallbackQuery, state: FSMContext):
+    state_data = await state.get_data()
+    filter_id = state_data.get("filter_id")
+
+    if not filter_id:
+        await callback.message.answer("⚠️ Ошибка: не найден активный фильтр.")
+        await state.clear()
+        return
+
+    # Проверим наличие ключевых слов
+    keywords = await get_all_keyword_by_filter_id(filter_id)
+    if not keywords:
+        await callback.message.answer("❗ Вы не указали ни одного ключевого слова.")
+        return
+
+    await callback.message.answer("🔄 Поиск тендеров по вашему фильтру...")
+    await find_and_show_initial_matches(bot, callback.from_user.id, filter_id)
+
+    await state.clear()
+
+
+
 ###############################################################
 
 
@@ -400,7 +427,7 @@ async def select_filter_callback(callback: CallbackQuery, state: FSMContext):
     await state.update_data(filter_id=filter_id, filter_name=filter["name"])
 
     keywords = await get_all_keyword_by_filter_id(filter_id)
-    regions = get_regions_for_filter(filter_id)  # <-- вот тут заменили
+    regions = await get_regions_for_filter(filter_id)
     region_names = [REGION_CODES.get(code, code) for code in regions]
 
     # Парсим данные фильтра
@@ -482,7 +509,7 @@ async def paginate_filter_matches(callback: CallbackQuery):
         page = int(page_str)
         user_id = callback.from_user.id
 
-        keyboard = get_matches_keyboard(user_id=user_id, filter_id=filter_id, page=page)
+        keyboard = await get_matches_keyboard(user_id=user_id, filter_id=filter_id, page=page)
 
         await callback.message.edit_reply_markup(reply_markup=keyboard)
         await callback.answer()  # Убираем часики
@@ -496,7 +523,7 @@ async def show_filter_matches(callback: CallbackQuery):
     filter_id = int(callback.data.split(":")[1])
     user_id = callback.from_user.id
 
-    keyboard = get_matches_keyboard(user_id, filter_id, page=1)
+    keyboard = await get_matches_keyboard(user_id, filter_id, page=1)
     await callback.message.answer(
         text="Совпадения с фильтром:",
         reply_markup=keyboard
@@ -506,63 +533,84 @@ async def show_filter_matches(callback: CallbackQuery):
 @user_router.callback_query(F.data.startswith("show_match:"))
 async def show_match_details(callback: CallbackQuery):
     try:
-        _, match_type, match_id_str, filter_id_str, page_str = callback.data.split(":")
-        match_id = int(match_id_str)
+        _, announcement_id_str, filter_id_str, page_str, source = callback.data.split(":")
+        
+        announcement_id = announcement_id_str
+        match_id = int(announcement_id_str)
+        match_type = "announcement"
         filter_id = int(filter_id_str)
         page = int(page_str)
         user_id = callback.from_user.id
 
-        # Получаем данные фильтра для отображения имени
         filter_data = await get_filter_by_id(filter_id)
         if not filter_data:
             await callback.answer("Фильтр не найден.", show_alert=True)
             return
 
-        # Получаем лот или объявление
-        if match_type == "lot":
-            lot = get_lot_by_id(match_id)
-            if not lot:
-                await callback.answer("Лот не найден.", show_alert=True)
+        text = ""
+        link = ""
+        
+        if source == "goszakup":
+            goszakup_announcement = await get_announcement_by_id(int(announcement_id))
+            if not goszakup_announcement:
+                await callback.answer("Объявление Госзакупок не найдено.", show_alert=True)
                 return
 
-            trd_buy_number_anno = lot.get("trd_buy_number_anno", "").split("-")[0]
-            link = f"https://goszakup.gov.kz/ru/announce/index/{trd_buy_number_anno}"
-
-            text = (
-                f"📦 <b>Детали тендера</b>\n"
-                f"🔍 Совпадение с фильтром: <b>{filter_data['name']}</b>\n\n"
-                f"<b>📄 Название:</b> {lot.get('name_ru')}\n"
-                f"<b>📝 Описание:</b> {lot.get('description_ru')}\n"
-                f"<b>👤 Заказчик:</b> {lot.get('customer_name_ru')}\n"
-                f"<b>📦 Кол-во:</b> {lot.get('count')}\n"
-                f"<b>💰 Сумма:</b> {lot.get('amount')} тг\n"
-                f"<b>🆔 ID:</b> {lot.get('trd_buy_number_anno')}"
-            )
-
-        elif match_type == "announcement":
-            announcement = get_announcement_by_id(match_id)
-            if not announcement:
-                await callback.answer("Объявление не найдено.", show_alert=True)
-                return
-
-            number = announcement.get("number_anno", "—").split("-")[0]
+            number = goszakup_announcement.get("number_anno", "—").split("-")[0]
             link = f"https://goszakup.gov.kz/ru/announce/index/{number}"
-            additional_details = get_tender_additional_details(match_id, match_type)
+            
+            additional_details = await get_tender_additional_details(int(announcement_id), "announcement")
             region_name = additional_details.get("region_name", "неизвестно") if additional_details else "неизвестно"
             signs = additional_details.get("signs", "нет данных") if additional_details else "нет данных"
             
             text = (
-                f"📢 <b>Объявление из избранного</b>\n\n"
-                f"📌 <b>Название:</b>\n{announcement.get('name_ru', '—')}\n\n"
-                f"📅 <b>Подача заявок:</b>\nс <code>{announcement.get('start_date', '—')}</code> до <code>{announcement.get('end_date', '—')}</code>\n"
-                f"💰 <b>Сумма:</b> <code>{announcement.get('total_sum', '—')} ₸</code>\n"
+                f"📢 <b>Объявление (Госзакупки)</b>\n\n"
+                f"📌 <b>Название:</b>\n{goszakup_announcement.get('name_ru', '—')}\n\n"
+                f"📅 <b>Подача заявок:</b>\nс <code>{goszakup_announcement.get('start_date', '—')}</code> до <code>{goszakup_announcement.get('end_date', '—')}</code>\n"
+                f"💰 <b>Сумма:</b> <code>{goszakup_announcement.get('total_sum', '—')} ₸</code>\n"
                 f"🌍 <b>Регион:</b> {region_name}\n"
-                f"🆔 <b>ID:</b> <code>{announcement.get('number_anno', '—')}</code>\n"
+                f"🆔 <b>ID:</b> <code>{goszakup_announcement.get('number_anno', '—')}</code>\n"
                 f"🏷 <b>Признаки:</b> {signs}"
             )
+
+        elif source == "mitwork":
+            mitwork_announcement = await get_mitwork_announcement_by_id(announcement_id)
+            if not mitwork_announcement:
+                await callback.answer("Объявление Mitwork не найдено.", show_alert=True)
+                return
+            
+            # Получаем все лоты, связанные с этим объявлением Mitwork, чтобы их вывести
+            mitwork_lots = await get_mitwork_lots_by_announcement_id(announcement_id)
+            
+            link = f"https://eep.mitwork.kz/ru/publics/buy/{announcement_id}" 
+            
+            lots_text = ""
+            if mitwork_lots:
+                lots_text = "\n\n<b>📦 Лоты:</b>"
+                for i, lot in enumerate(mitwork_lots):
+                    lots_text += (
+                        f"\n  — {lot.get('name_ru', '—')} "
+                        f"(<code>{lot.get('lot_sum', '—')} ₸</code>)"
+                    )
+                    if i >= 2: # Например, показываем до 3 лотов
+                        lots_text += f"\n  ...и другие {len(mitwork_lots) - (i + 1)} лотов. Смотрите на сайте."
+                        break
+            else:
+                lots_text = "\n\n<i>(Лоты отсутствуют или не найдены)</i>"
+
+
+            text = (
+                f"✨ <b>Объявление (Mitwork)</b>\n"
+                f"🔍 Совпадение с фильтром: <b>{filter_data['name']}</b>\n\n"
+                f"<b>📌 Название:</b>\n{mitwork_announcement.get('name_ru', '—')}\n"
+                f"📅 <b>Подача заявок:</b>\nс <code>{mitwork_announcement.get('start_date', '—')}</code> до <code>{mitwork_announcement.get('end_date', '—')}</code>\n"
+                f"🆔 <b>ID объявления:</b> <code>{mitwork_announcement.get('announcement_id', '—')}</code>"
+                f"{lots_text}"
+            )
         else:
-            await callback.answer("Неверный тип совпадения.", show_alert=True)
+            await callback.answer("Неизвестный источник данных.", show_alert=True)
             return
+
 
         # Кнопки
         buttons = [
@@ -589,7 +637,7 @@ async def show_match_details(callback: CallbackQuery):
 @user_router.message(F.text == "📜 Избранные объявления")
 async def show_user_favorites(message: Message):
     user_id = message.from_user.id
-    favorites = get_user_favorites(user_id)  
+    favorites = await get_user_favorites(user_id)  
 
     if not favorites:
         await message.answer("У вас нет избранных объявлений.")
@@ -624,7 +672,7 @@ async def handle_add_favorite(callback: CallbackQuery):
 async def paginate_favorites(callback: CallbackQuery):
     page = int(callback.data.split(":")[1])
     user_id = callback.from_user.id
-    favorites = get_user_favorites(user_id)
+    favorites = await get_user_favorites(user_id)
 
     if not favorites:
         await callback.message.edit_text("У вас ещё нет избранных.")
@@ -645,7 +693,7 @@ async def show_favorite_detail(callback: CallbackQuery):
         page = int(page_str)
 
         if match_type == "lot":
-            lot = get_lot_by_id(match_id)
+            lot = await get_lot_by_id(match_id)
             if not lot:
                 await callback.answer("Лот не найден.", show_alert=True)
                 return
@@ -664,14 +712,14 @@ async def show_favorite_detail(callback: CallbackQuery):
             )
 
         elif match_type == "announcement":
-            announcement = get_announcement_by_id(match_id)
+            announcement = await get_announcement_by_id(match_id)
             if not announcement:
                 await callback.answer("Объявление не найдено в избранном.", show_alert=True)
                 return
 
             number = announcement.get("number_anno", "—").split("-")[0]
             link = f"https://goszakup.gov.kz/ru/announce/index/{number}"
-            additional_details = get_tender_additional_details(match_id, match_type)
+            additional_details = await get_tender_additional_details(match_id, match_type)
             region_name = additional_details.get("region_name", "неизвестно") if additional_details else "неизвестно"
             signs = additional_details.get("signs", "нет данных") if additional_details else "нет данных"
             
@@ -718,7 +766,7 @@ async def remove_favorite_callback(callback: CallbackQuery):
 
     await callback.answer("Удалено из избранного.")
 
-    favorites = get_user_favorites(user_id)
+    favorites = await get_user_favorites(user_id)
     if not favorites:
         await callback.message.edit_text("У вас больше нет избранных.")
         return
@@ -742,7 +790,7 @@ async def open_region_keyboard(callback: CallbackQuery, state: FSMContext):
         await callback.message.answer("⚠️ Фильтр не выбран.")
         return
 
-    keyboard = get_region_filter_keyboard(filter_id)
+    keyboard = await get_region_filter_keyboard(filter_id)
     await callback.message.edit_text("Выберите регион для фильтра:", reply_markup=keyboard)
 
 
@@ -775,7 +823,7 @@ async def handle_region_selection(callback: CallbackQuery, state: FSMContext):
         else:
             await callback.answer(f"⚠️ Не удалось удалить регион", show_alert=False)
 
-    updated_keyboard = get_region_filter_keyboard(filter_id=filter_id, page=page)
+    updated_keyboard = await get_region_filter_keyboard(filter_id=filter_id, page=page)
     await callback.message.edit_reply_markup(reply_markup=updated_keyboard)
 
 
@@ -785,7 +833,7 @@ async def region_page_callback(callback: CallbackQuery):
     filter_id = int(filter_id_str)
     page = int(page_str)
 
-    keyboard = get_region_filter_keyboard(filter_id=filter_id, page=page)
+    keyboard = await get_region_filter_keyboard(filter_id=filter_id, page=page)
     await callback.message.edit_reply_markup(reply_markup=keyboard)
     await callback.answer()
 

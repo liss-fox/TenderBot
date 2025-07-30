@@ -20,7 +20,6 @@ class UserCheckMiddleware(BaseMiddleware):
             Registration.first_name.state,
             Registration.last_name.state,
             Registration.phone.state,
-            Registration.comment.state,
             UserSubscription.waiting_for_payment_proof.state,
         }
 

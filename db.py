@@ -105,9 +105,20 @@ def init_db():
             start_date TEXT,
             end_date TEXT,
             org_bin TEXT,
-            total_sum REAL
+            total_sum REAL,
+            source TEXT
         )
     """)
+
+    try:
+        cursor.execute("ALTER TABLE announcements ADD COLUMN source TEXT;")
+        print("Колонка 'source' добавлена в таблицу 'announcements' (если отсутствовала).")
+    except sqlite3.OperationalError as e:
+        if "duplicate column name: source" in str(e):
+            print("Колонка 'source' уже существует в таблице 'announcements'.")
+        else:
+            raise e
+
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS filter_regions (
@@ -233,6 +244,23 @@ def init_db():
     )
     """)
 
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS mitwork_lots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            lot_id TEXT NOT NULL UNIQUE,       -- ИЗМЕНЕНО: mitwork_lot_id переименовано в lot_id
+            announcement_id TEXT NOT NULL,
+            name_ru TEXT,                      -- ИЗМЕНЕНО: description_ru переименовано в name_ru
+            region_name TEXT,
+            region_code TEXT,
+            lot_link TEXT,
+            lot_number TEXT,
+            lot_sum REAL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (announcement_id) REFERENCES announcements(announcement_id) ON DELETE CASCADE
+    )
+    """)
+
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_categories_parent_id ON categories(parent_id);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_filters_user_id ON filters(user_id);")
 
@@ -262,6 +290,7 @@ def init_db():
 
     cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tender_details_tender_id ON tender_details(tender_id);")
 
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_mitwork_lots_announcement_id ON mitwork_lots (announcement_id);")
 
     cursor.execute("PRAGMA foreign_keys = ON")
 
@@ -271,13 +300,13 @@ def init_db():
 
 ################User-Admin Functions###################
 
-def add_user(telegram_id, first_name, last_name, phone, comment):
+def add_user(telegram_id, first_name, last_name, phone):
     conn = sqlite3.connect("main.db")
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT INTO users (telegram_id, first_name, last_name, phone, comment, is_approved)
-        VALUES (?, ?, ?, ?, ?, 1)
-    """, (telegram_id, first_name, last_name, phone, comment))
+        INSERT INTO users (telegram_id, first_name, last_name, phone, is_approved)
+        VALUES (?, ?, ?, ?, 1)
+    """, (telegram_id, first_name, last_name, phone,))
     conn.commit()
     conn.close()
 
@@ -346,24 +375,6 @@ def delete_user_by_id(user_id):
     conn = sqlite3.connect("main.db")
     cursor = conn.cursor()
     cursor.execute("DELETE FROM users WHERE id = ?", (user_id,))
-    conn.commit()
-    conn.close()
-
-
-def save_user_filters(user_id, filters: dict):
-    filters_json = json.dumps(filters, ensure_ascii=False)
-
-    conn = sqlite3.connect("main.db")
-    cursor = conn.cursor()
-
-    cursor.execute("SELECT id FROM filters WHERE user_id = ?", (user_id,))
-    existing = cursor.fetchone()
-
-    if existing:
-        cursor.execute("UPDATE filters SET filter_data = ? WHERE user_id = ?", (filters_json, user_id))
-    else:
-        cursor.execute("INSERT INTO filters (user_id, filter_data) VALUES (?, ?)", (user_id, filters_json))
-
     conn.commit()
     conn.close()
 
@@ -444,25 +455,6 @@ def get_user_filters(user_id):
     conn.close()
     return [dict(row) for row in rows]  # Преобразуем в список словарей
 
-'''
-def add_shown_tender(user_id: int, tender_id: int, filter_id: int, tender_table: str):
-    if tender_table not in ('lots', 'announcements'):
-        raise ValueError("tender_table должен быть 'lots' или 'announcements'")
-
-    conn = sqlite3.connect("main.db")
-    cursor = conn.cursor()
-
-    try:
-        cursor.execute("""
-            INSERT INTO shown_tenders (user_id, tender_id, filter_id, tender_table)
-            VALUES (?, ?, ?, ?)
-        """, (user_id, tender_id, filter_id, tender_table))
-        conn.commit()
-    except sqlite3.IntegrityError as e:
-        print(f"IntegrityError при добавлении показанного тендера: {e}")
-    finally:
-        conn.close()
-'''
 
 ################Tender-Lots-Announcements Functions###################
 
@@ -514,39 +506,53 @@ def insert_lots(lots):
     return inserted
 
 
-def insert_announcements(announcements):
-    inserted = 0
-    with sqlite3.connect("main.db") as conn:
-        cursor = conn.cursor()
-        to_insert = []
-        for item in announcements:
-            try:
-                to_insert.append((
-                    item.get("id"),
-                    item.get("number_anno"),
-                    item.get("name_ru"),
-                    item.get("publish_date"),
-                    item.get("start_date"),
-                    item.get("end_date"),
-                    item.get("org_bin"),
-                    item.get("total_sum")
-                ))
-            except Exception as e:
-                log(f"Ошибка подготовки объявления {item.get('id')}: {e}", level="error")
+async def insert_announcements(announcements: List[Dict], source: str) -> int:
+    if not announcements:
+        log(f"Нет объявлений для обработки для источника {source}.", level="info")
+        return False
+    
+    inserted_count = 0
+    try:
+        async with aiosqlite.connect("main.db") as db:
+            async with db.cursor() as cursor: 
+                to_insert = []
+                for item in announcements:
+                    try:
+                        to_insert.append((
+                            item.get("id"),
+                            item.get("number_anno"),
+                            item.get("name_ru"),
+                            item.get("publish_date"),
+                            item.get("start_date"),
+                            item.get("end_date"),
+                            item.get("org_bin"),
+                            item.get("total_sum"),
+                            source
+                        ))
+                    except Exception as e:
+                        log(f"Ошибка подготовки объявления {item.get('id')}: {e}", level="error")
+                
+                if to_insert:
+                    await cursor.executemany(
+                        """
+                        INSERT OR IGNORE INTO announcements (
+                            announcement_id, number_anno, name_ru, publish_date,
+                            start_date, end_date, org_bin, total_sum, source 
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        to_insert
+                    )
+                    inserted_count = cursor.rowcount
+                    await db.commit()
+                    log(f"Успешно вставлено: {inserted_count} новых объявлений из {source}.")
+                    return inserted_count
+                else:
+                    log(f"Нет подготовленных объявлений для вставки для источника {source}.", level="info")
+                    return inserted_count
+    except Exception as e:
+        log(f"Критическая ошибка при вставке объявлений: {e}", level="error")
+        return False
 
-        if to_insert:
-            try:
-                cursor.executemany("""
-                    INSERT OR IGNORE INTO announcements (
-                        announcement_id, number_anno, name_ru, publish_date,
-                        start_date, end_date, org_bin, total_sum
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """, to_insert)
-                inserted = cursor.rowcount
-            except Exception as e:
-                log(f"Ошибка вставки объявлений: {e}", level="error")
-        conn.commit()
-    return inserted
 
 
 def get_recent_lot_ids(limit):
@@ -561,14 +567,15 @@ def get_recent_lot_ids(limit):
     return set(row[0] for row in rows if row[0] is not None)
 
 
-def get_recent_announcement_ids(limit):
+def get_recent_announcement_ids(limit, source):
     with sqlite3.connect("main.db") as conn:
         cursor = conn.cursor()
         cursor.execute("""
             SELECT announcement_id FROM announcements
+            WHERE source = ?
             ORDER BY id DESC
             LIMIT ?
-        """, (limit,))
+        """, (source, limit,))
         rows = cursor.fetchall()
     return set(row[0] for row in rows if row[0] is not None)
 
@@ -617,50 +624,86 @@ def delete_oldest_lots(count):
     conn.close()
     return deleted_count
 
+def get_current_announcement_count_from_db(source: str) -> int:
+    with sqlite3.connect("main.db") as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM announcements WHERE source = ?", (source,))
+        count = cursor.fetchone()[0]
+    return count
 
+async def delete_oldest_announcements(source: str, count_to_delete: int) -> int:
+    if count_to_delete <= 0:
+        log(f"Необходимо удалить 0 или отрицательное количество записей для источника '{source}'. Удаление не требуется.", level="info")
+        return 0
 
-def delete_oldest_announcements(count):
-    conn = sqlite3.connect("main.db")
-    cursor = conn.cursor()
+    log(f"Начинаю удаление {count_to_delete} старейших объявлений для источника '{source}'...")
 
-    # Получаем id старейших записей из announcements
-    cursor.execute("""
-        SELECT announcement_id FROM announcements
-        ORDER BY announcement_id ASC
-        LIMIT ?
-    """, (count,))
-    ids_to_delete = [row[0] for row in cursor.fetchall()]
+    try:
+        async with aiosqlite.connect("main.db") as conn:
+            # Создаем курсор для выполнения операций
+            cursor = await conn.cursor()
 
-    deleted_count = 0
-    if ids_to_delete:
-        placeholders = ','.join('?' for _ in ids_to_delete)
+            # Получаем ID объявлений для удаления
+            await cursor.execute(
+                """
+                SELECT announcement_id FROM announcements
+                WHERE source = ?
+                ORDER BY id ASC -- Предполагаем, что 'id' является автоинкрементным и отражает порядок добавления.
+                LIMIT ?
+                """, 
+                (source, count_to_delete)
+            )
+            ids_to_delete = [row[0] for row in await cursor.fetchall()]
 
-        # Удаляем из announcements
-        cursor.execute(f"""
-            DELETE FROM announcements
-            WHERE announcement_id IN ({placeholders})
-        """, ids_to_delete)
-        deleted_count = cursor.rowcount
+            deleted_count_main = 0
+            if ids_to_delete:
+                placeholders = ','.join('?' for _ in ids_to_delete)
 
-        # Удаляем связанные записи
-        cursor.execute(f"""
-            DELETE FROM shown_announcements
-            WHERE announcement_id IN ({placeholders})
-        """, ids_to_delete)
+                # Удаление из основной таблицы объявлений
+                await cursor.execute(f"""
+                    DELETE FROM announcements
+                    WHERE source = ? AND announcement_id IN ({placeholders})
+                """, (source, *ids_to_delete))
+                deleted_count_main = cursor.rowcount # Используем cursor.rowcount
+                log(f"Из 'announcements' удалено {deleted_count_main} записей для источника '{source}'.")
 
-        cursor.execute(f"""
-            DELETE FROM favorites
-            WHERE match_type = 'announcement' AND match_id IN ({placeholders})
-        """, ids_to_delete)
+                # Удаление связанных записей из shown_announcements
+                await cursor.execute(f"""
+                    DELETE FROM shown_announcements
+                    WHERE announcement_id IN ({placeholders})
+                """, ids_to_delete)
+                log(f"Из 'shown_announcements' удалено {cursor.rowcount} связанных записей.")
 
-        cursor.execute(f"""
-            DELETE FROM tender_details
-            WHERE tender_id IN ({placeholders}) AND tender_type = 'announcement'
-        """, ids_to_delete)
+                # Удаление связанных записей из favorites
+                await cursor.execute(f"""
+                    DELETE FROM favorites
+                    WHERE match_type = 'announcement' AND match_id IN ({placeholders})
+                """, ids_to_delete)
+                log(f"Из 'favorites' удалено {cursor.rowcount} связанных записей.")
 
-    conn.commit()
-    conn.close()
-    return deleted_count
+                if source == "goszakup":
+                    await cursor.execute(f"""
+                        DELETE FROM tender_details
+                        WHERE tender_id IN ({placeholders}) AND tender_type = 'announcement'
+                    """, ids_to_delete)
+                    log(f"Из 'tender_details' удалено {cursor.rowcount} связанных записей для 'goszakup'.")
+                
+                if source == "mitwork":
+                    await cursor.execute(f"""
+                        DELETE FROM mitwork_lots
+                        WHERE announcement_id IN ({placeholders})
+                    """, ids_to_delete)
+                    log(f"Из 'mitwork_lots' удалено {cursor.rowcount} связанных записей для 'mitwork'.")
+
+                await conn.commit() # Коммит транзакции
+                log(f"Полностью завершено удаление старых объявлений для источника '{source}'. Всего удалено из основной таблицы: {deleted_count_main}.")
+                return deleted_count_main
+            else:
+                log(f"Не найдено записей для удаления для источника '{source}'.", level="info")
+                return 0
+    except Exception as e:
+        log(f"Критическая ошибка при удалении старейших объявлений для источника '{source}': {e}", level="error")
+        return 0
 
 
 ############################
@@ -692,23 +735,19 @@ async def get_all_announcements() -> List[Dict]:
         return []
 
 
-def get_lot_by_id(tender_id: int) -> dict | None:
-    conn = sqlite3.connect("main.db")
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM lots WHERE lot_id = ?", (tender_id,))
-    row = cursor.fetchone()
-    conn.close()
-    return dict(row) if row else None
+async def get_lot_by_id(lot_id: int) -> Optional[Dict]:
+    async with aiosqlite.connect("main.db") as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("SELECT * FROM mitwork_lots WHERE lot_id = ?", (lot_id,))
+        row = await cursor.fetchone()
+        return dict(row) if row else None
 
-def get_announcement_by_id(tender_id: int) -> dict | None:
-    conn = sqlite3.connect("main.db")
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM announcements WHERE announcement_id = ?", (tender_id,))
-    row = cursor.fetchone()
-    conn.close()
-    return dict(row) if row else None
+async def get_announcement_by_id(announcement_id: int) -> Optional[Dict]:
+    async with aiosqlite.connect("main.db") as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("SELECT * FROM announcements WHERE announcement_id = ?", (announcement_id,))
+        row = await cursor.fetchone()
+        return dict(row) if row else None
 
 ############################
 
@@ -839,7 +878,7 @@ async def get_user_id_by_filter_id(filter_id: int) -> Optional[int]:
         log(f"DB ERROR: Ошибка при получении user_id по filter_id {filter_id}: {e}", level="error")
         return None
 
-async def add_shown_lot(conn: aiosqlite.Connection, user_id: int, lot_id: int, filter_id: int, keyword: str) -> Optional[int]:
+async def add_shown_lot(conn: aiosqlite.Connection, user_id: int, lot_id: str, filter_id: int, keyword: str) -> Optional[int]:
     """
     Асинхронно добавляет запись о показанном лоте в БД, используя переданное соединение.
     НЕ выполняет conn.commit() и НЕ закрывает соединение.
@@ -856,7 +895,7 @@ async def add_shown_lot(conn: aiosqlite.Connection, user_id: int, lot_id: int, f
         return None
 
 
-async def add_shown_announcement(conn: aiosqlite.Connection, user_id: int, announcement_id: int, filter_id: int, keyword: str) -> Optional[int]:
+async def add_shown_announcement(conn: aiosqlite.Connection, user_id: int, announcement_id: str, filter_id: int, keyword: str) -> Optional[int]:
     """
     Асинхронно добавляет запись о показанном объявлении в БД, используя переданное соединение.
     НЕ выполняет conn.commit() и НЕ закрывает соединение.
@@ -889,24 +928,38 @@ def get_shown_lots_by_filter_id(user_id: int, filter_id: int):
 
     return [{"id": row["id"], "title": row["title"], "type": "lot", "shown_at": row["shown_at"]} for row in rows]
 
-def get_shown_announcements_by_filter_id(user_id: int, filter_id: int):
-    conn = sqlite3.connect("main.db")
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT a.announcement_id AS id, a.name_ru AS title, s.shown_at
-        FROM shown_announcements s
-        JOIN announcements a ON s.announcement_id = a.announcement_id
-        WHERE s.user_id = ? AND s.filter_id = ?
-        ORDER BY s.shown_at DESC
-        LIMIT 50
-    """, (user_id, filter_id))
-    rows = cursor.fetchall()
-    conn.close()
+async def get_shown_announcements_by_filter_id(user_id: int, filter_id: int) -> List[Dict]:
+    async with aiosqlite.connect("main.db") as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("""
+            SELECT
+                a.announcement_id AS announcement_id,
+                a.name_ru AS title,
+                s.shown_at,
+                a.source AS source
+            FROM
+                shown_announcements s
+            JOIN
+                announcements a ON s.announcement_id = a.announcement_id
+            WHERE
+                s.user_id = ? AND s.filter_id = ?
+            ORDER BY
+                s.shown_at DESC
+            LIMIT 50
+        """, (user_id, filter_id))
+        rows = await cursor.fetchall()
+        return [
+            {
+                "announcement_id": row["announcement_id"],
+                "title": row["title"],
+                "type": "announcement",
+                "shown_at": row["shown_at"],
+                "source": row["source"]
+            }
+            for row in rows
+        ]
 
-    return [{"id": row["id"], "title": row["title"], "type": "announcement", "shown_at": row["shown_at"]} for row in rows]
-
-async def save_matches_to_shown_tables(user_id, filter_id, matched_items):
+async def save_matches_to_shown_tables(user_id: int, filter_id: int, matched_items: List[Dict]):
     if not matched_items:
         log(f"DEBUG: save_matches_to_shown_tables: Нет совпадений для сохранения для user_id {user_id}, filter_id {filter_id}.", level="debug")
         return
@@ -914,17 +967,22 @@ async def save_matches_to_shown_tables(user_id, filter_id, matched_items):
     try:
         async with aiosqlite.connect("main.db") as conn:
             for item in matched_items:
-                keyword = item["filter_keyword"]
-                if item["type"] == "lot":
-                    # Передаем ОБЪЕКТ СОЕДИНЕНИЯ 'conn'
-                    await add_shown_lot(conn, user_id, item["lot_id"], filter_id, keyword) 
-                elif item["type"] == "announcement":
-                    # Передаем ОБЪЕКТ СОЕДИНЕНИЯ 'conn'
-                    await add_shown_announcement(conn, user_id, item["announcement_id"], filter_id, keyword)    
-            await conn.commit()
+                item_type = item["type"] # 'announcement' или 'lot'
+                item_id_to_save = item["item_id_for_shown_table"] # ID для сохранения (announcement_id или lot_id)
+                keyword = item["keyword"] # Ключевое слово, по которому совпало
+
+                if item_type == "lot":
+                    await add_shown_lot(conn, user_id, item_id_to_save, filter_id, keyword) 
+                elif item_type == "announcement":
+                    await add_shown_announcement(conn, user_id, item_id_to_save, filter_id, keyword)    
+                else:
+                    log(f"WARNING: Неизвестный тип элемента '{item_type}' для сохранения в показанные таблицы. Пропускаем.", level="warning")
+
+            await conn.commit() # Коммит всех операций в рамках одной транзакции
             log(f"INFO: save_matches_to_shown_tables: Успешно сохранено {len(matched_items)} совпадений для user_id {user_id}, filter_id {filter_id}.", level="info")
     except Exception as e:
         log(f"[ERROR] Ошибка при пакетном сохранении совпадений для user_id {user_id}, filter_id {filter_id}: {e}", level="error")
+
 
 
 async def save_filtered_items_to_shown_tables_batch(items_to_process: List[Tuple[Dict, int, str]]):
@@ -1020,29 +1078,31 @@ def remove_favorite(match_id: int, match_type: str, user_id: int):
     conn.close()
 
 
-def get_user_favorites(user_id: int) -> list[dict]:
-    conn = sqlite3.connect("main.db")
-    cursor = conn.cursor()
+async def get_user_favorites(user_id: int) -> List[Dict]:
+    async with aiosqlite.connect("main.db") as db:
+        db.row_factory = aiosqlite.Row # Устанавливаем row_factory для получения результатов как словарей
+        cursor = await db.execute("""
+            SELECT match_id, match_type FROM favorites
+            WHERE user_id = ?
+            ORDER BY added_at DESC
+        """, (user_id,))
 
-    cursor.execute("""
-        SELECT match_id, match_type FROM favorites
-        WHERE user_id = ?
-        ORDER BY added_at DESC
-    """, (user_id,))
-
-    rows = cursor.fetchall()
-    conn.close()
+        rows = await cursor.fetchall()
 
     favorites = []
 
-    for match_id, match_type in rows:
+    for row in rows: # Итерируемся по полученным строкам
+        match_id = row['match_id'] # Извлекаем значения по ключам
+        match_type = row['match_type']
         name = "Без названия"
+        
+        # Важно: вызываем вложенные асинхронные функции с await
         if match_type == "lot":
-            lot = get_lot_by_id(match_id)
+            lot = await get_lot_by_id(match_id)
             if lot:
                 name = lot.get("name_ru", name)
         elif match_type == "announcement":
-            ann = get_announcement_by_id(match_id)
+            ann = await get_announcement_by_id(match_id)
             if ann:
                 name = ann.get("name_ru", name)
 
@@ -1163,47 +1223,36 @@ def get_filters_regions() -> dict[int, list[str]]:
     return dict(result)
 
 
-def get_regions_for_filter(filter_id: int) -> list[str]:
-    conn = sqlite3.connect("main.db")
-    cursor = conn.cursor()
-
-    query = """
-        SELECT region_code
-        FROM filter_regions
-        WHERE filter_id = ?
-    """
-    cursor.execute(query, (filter_id,))
-    rows = cursor.fetchall()
-    conn.close()
-
-    return [row[0] for row in rows]
+async def get_regions_for_filter(filter_id: int) -> List[str]:
+    try:
+        async with aiosqlite.connect("main.db") as db:
+            db.row_factory = aiosqlite.Row
+            query = """
+                SELECT region_code
+                FROM filter_regions
+                WHERE filter_id = ?
+            """
+            async with db.execute(query, (filter_id,)) as cursor:
+                rows = await cursor.fetchall()
+                return [row["region_code"] for row in rows]
+    except Exception as e:
+        log(f"DB_FILTER: Error getting regions for filter ID {filter_id}: {e}", level="error")
+        return []
 
 
 ################################
 
 
-def get_tender_additional_details(tender_id: int, tender_type: str):
-    conn = sqlite3.connect("main.db")
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    try:
-        query = """
+async def get_tender_additional_details(tender_id: int, tender_type: str) -> Optional[Dict]:
+    async with aiosqlite.connect("main.db") as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("""
             SELECT region_name, signs
             FROM tender_details
             WHERE tender_id = ? AND tender_type = ?
-            LIMIT 1
-        """
-        cursor.execute(query, (tender_id, tender_type))
-        row = cursor.fetchone()
-
-        if row:
-            return dict(row)
-        else:
-            log(f"DB: Дополнительные детали не найдены для tender_id={tender_id}, tender_type='{tender_type}'", level="debug")
-            return None
-    except Exception as e:
-        log(f"DB ERROR in get_tender_additional_details for tender_id={tender_id}, tender_type='{tender_type}': {e}", level="error")
-        return None
+        """, (tender_id, tender_type))
+        row = await cursor.fetchone()
+        return dict(row) if row else None
 
 
 async def get_internal_user_id_from_telegram_id_db(telegram_id: int) -> Optional[int]:

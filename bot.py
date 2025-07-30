@@ -2,7 +2,6 @@ import asyncio
 from logger import log
 from aiogram import Bot, Dispatcher, Router
 from aiogram.types import Message
-from aiogram.enums import ParseMode
 from aiogram.fsm.context import FSMContext
 from aiogram.exceptions import TelegramNetworkError
 from aiogram import F
@@ -76,24 +75,55 @@ async def main():
         args=(bot,), # Аргументы для функции передаются здесь
         name="Ежечасная деактивация подписок"
     )
+    
+    scheduler_started = False
 
-    scheduler.start()
-    log("[⚙️] Планировщик APScheduler запущен.")
-
-    # ✅ Запускаем парсер в фоне
-    asyncio.create_task(run_parcer_loop(bot))
-
+    parcer_task = None 
+    
     log("[🚀] Запуск бота...")
     
-    while True: # Добавляем бесконечный цикл для перезапуска
+    while True:
         try:
-            await dp.start_polling(bot)
+            if not scheduler_started:
+                scheduler.start()
+                scheduler_started = True
+                log("[⚙️] Планировщик APScheduler запущен.")
+
+            if parcer_task is None or parcer_task.done(): 
+                if parcer_task is not None: # Логируем перезапуск, если задача уже была
+                    log("[⚙️] Задача парсера завершилась или упала. Запускаю новую.")
+                parcer_task = asyncio.create_task(run_parcer_loop(bot))
+                log("[⚙️] Задача парсера запущена в фоне.")
+
+            await dp.start_polling(bot) # Основной процесс, который может упасть
+
         except TelegramNetworkError as e:
-            log(f"[CRITICAL ERROR] TelegramNetworkError: {e}. Попытка перезапуска через 10 секунд...", level="error")
+            log(f"[CRITICAL ERROR] TelegramNetworkError: {e}. Попытка перезапуска polling через 10 секунд...", level="error")
+            if parcer_task and not parcer_task.done():
+                log("[⚙️] Отмена текущей задачи парсера из-за сетевой ошибкиpolling.")
+                parcer_task.cancel() 
+                try:
+                    await parcer_task # Ждем, пока отмена произойдет
+                except asyncio.CancelledError:
+                    log("[⚙️] Задача парсера успешно отменена.")
             await asyncio.sleep(10) # Ждем перед перезапуском
+
         except Exception as e:
             log(f"[CRITICAL ERROR] Неожиданная ошибка при запуске polling: {e}. Попытка перезапуска через 10 секунд...", level="error")
+            # Аналогично для других непредвиденных ошибок polling
+            if parcer_task and not parcer_task.done():
+                log("[⚙️] Отмена текущей задачи парсера из-за неожиданной ошибки polling.")
+                parcer_task.cancel()
+                try:
+                    await parcer_task
+                except asyncio.CancelledError:
+                    log("[⚙️] Задача парсера успешно отменена.")
             await asyncio.sleep(10) # Ждем перед перезапуском
 
 if __name__ == '__main__':
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        log("Бот остановлен пользователем (KeyboardInterrupt).", level="info")
+    except Exception as e:
+        log(f"Критическая ошибка вне цикла polling: {e}", level="error")

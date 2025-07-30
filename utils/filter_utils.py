@@ -2,7 +2,53 @@ import os
 from typing import Set, List, Dict, Any, Optional, Tuple
 from logger import log
 from db import get_internal_user_id_from_telegram_id_db
+from db import (
+    get_all_raw_filter_keywords_with_user_ids,
+    get_filter_by_id,
+    get_user_id_by_filter_id
+)
+from notifications import send_keyword_limit_exceeded_notification
+from db_subscriptions import get_all_active_subscriptions_with_limits
 from config import ADMIN_IDS
+
+
+async def get_active_filtered_keywords_map(bot) -> Dict[str, List[int]]:
+    """
+    Получает все активные ключевые слова и формирует карту для фильтрации,
+    учитывая лимиты подписок и отправляя уведомления о превышении лимитов.
+    """
+    log("Запускается процесс формирования карты активных ключевых слов.", level="info")
+
+    # 1. Получаем все сырые ключевые слова из БД
+    raw_keywords_data = await get_all_raw_filter_keywords_with_user_ids()
+    log(f"DEBUG: Получены сырые ключевые слова из БД. Количество: {len(raw_keywords_data)}", level="debug")
+    # log(f"DEBUG: Сырые ключевые слова: {raw_keywords_data}", level="debug") # Отключено для избежания больших логов
+
+    # 2. Получаем все активные подписки с их лимитами
+    active_subs_data = await get_all_active_subscriptions_with_limits()
+    log(f"DEBUG: Получены данные по активным подпискам. Количество: {len(active_subs_data)}", level="debug")
+    # log(f"DEBUG: Данные по активным подпискам: {active_subs_data}", level="debug") # Отключено для избежания больших логов
+    
+    # 3. Собираем итоговую карту актуальных ключевых слов с учетом лимитов
+    active_and_limited_keyword_map, users_to_notify = await build_active_and_limited_keywords_map(
+        raw_keywords_data, 
+        active_subs_data
+    )
+    log(f"DEBUG: Сформирована карта активных и ограниченных ключевых слов. Количество ключей: {len(active_and_limited_keyword_map)}", level="debug")
+    # log(f"DEBUG: Карта ключевых слов: {active_and_limited_keyword_map}", level="debug")
+    log(f"DEBUG: Пользователи для уведомления о превышении лимита: {len(users_to_notify)}", level="debug")
+
+    # ОТПРАВКА УВЕДОМЛЕНИЙ
+    if users_to_notify:
+        log(f"Отправка уведомлений {len(users_to_notify)} пользователям о превышении лимита ключевых слов.", level="info")
+        for telegram_id, user_data in users_to_notify.items():
+            user_word_limit = user_data['word_limit']
+            await send_keyword_limit_exceeded_notification(bot, telegram_id, user_word_limit, active_and_limited_keyword_map)
+    else:
+        log("Нет пользователей для уведомления о превышении лимита ключевых слов.", level="info")
+    
+    log("Формирование карты активных ключевых слов завершено.", level="info")
+    return active_and_limited_keyword_map
 
 
 async def build_active_and_limited_keywords_map(

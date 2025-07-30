@@ -40,52 +40,15 @@ async def notify_admin(bot: Bot, data: dict, telegram_id: int):
         f"📨 Новый пользователь зарегистрировался:\n\n"
         f"👤 {data['first_name']} {data['last_name']}\n"
         f"📞 {data['phone']}\n"
-        f"💬 {data['comment']}\n"
         f"🆔 Telegram ID: {telegram_id}"
     )
 
-    '''
-    buttons = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="✅ Одобрить", callback_data=f"approve_{telegram_id}"),
-            InlineKeyboardButton(text="❌ Отклонить", callback_data=f"reject_{telegram_id}")
-        ]
-    ])
-    '''
-
     for admin_id in ADMIN_IDS:
         try:
-            await bot.send_message(chat_id=admin_id, text=text, reply_markup=buttons)
+            await bot.send_message(chat_id=admin_id, text=text)
         except Exception as e:
             print(f"[Ошибка отправки админу {admin_id}]: {e}")
 
-
-'''
-# 👤 Обработка одобрения
-@admin_router.callback_query(F.data.startswith("approve_"))
-async def handle_approve(callback: CallbackQuery):
-    user_id = int(callback.data.split("_")[1])
-    approve_user(user_id)
-
-    user = get_user_name_by_telegram_id(user_id)
-    name = f"{user['first_name']} {user['last_name']}" if user else f"ID: {user_id}"
-
-    await callback.bot.send_message(chat_id=user_id, text="✅ Ваша заявка одобрена. Добро пожаловать!")
-    await callback.bot.send_message(chat_id=user_id, text="Открываю меню:", reply_markup=get_menu())
-    await callback.message.edit_text(f"✅ Заявка одобрена для пользователя: {name}")
-    await callback.answer()
-
-
-# 🚫 Обработка отклонения
-@admin_router.callback_query(F.data.startswith("reject_"))
-async def handle_reject(callback: CallbackQuery):
-    user_id = int(callback.data.split("_")[1])
-    delete_user_by_id(user_id)
-
-    await callback.bot.send_message(chat_id=user_id, text="❌ Ваша заявка отклонена.")
-    await callback.message.edit_text("❌ Заявка отклонена.")
-    await callback.answer()
-'''
 
 #####################################################
 
@@ -170,13 +133,32 @@ async def delete_user(callback: CallbackQuery):
 
 @admin_router.message(F.text == "📜 Логи")
 async def send_logs_file(message: types.Message):
-    log_file = "logs/bot.log"
+    general_log_file = "logs/bot.log"
+    parsing_log_file = "logs/parsing.log"
 
-    if not os.path.exists(log_file):
-        await message.answer("❌ Лог-файл не найден.")
+    found_log_files = []
+
+    if os.path.exists(general_log_file):
+        found_log_files.append(general_log_file)
+    else:
+        await message.answer(f"❌ Лог-файл **{os.path.basename(general_log_file)}** не найден.", parse_mode="Markdown")
+
+    if os.path.exists(parsing_log_file):
+        found_log_files.append(parsing_log_file)
+    else:
+        await message.answer(f"❌ Лог-файл **{os.path.basename(parsing_log_file)}** не найден.", parse_mode="Markdown")
+
+    if not found_log_files:
+        await message.answer("🤷‍♂️ Нет доступных лог-файлов для отправки.")
         return
 
-    await message.answer_document(types.FSInputFile(log_file), caption="📁 Текущий лог-файл: `bot.log`")
+    for log_path in found_log_files:
+        file_name = os.path.basename(log_path)
+        try:
+            await message.answer_document(types.FSInputFile(log_path), caption=f"📁 Текущий лог-файл: `{file_name}`", parse_mode="Markdown")
+        except Exception as e:
+            log(f"Ошибка при отправке лог-файла {file_name}: {e}", level="error") 
+            await message.answer(f"⚠️ Произошла ошибка при отправке файла `{file_name}`.", parse_mode="Markdown")
 
 
 @admin_router.message(F.text == "🗝️ Ключевые слова")
