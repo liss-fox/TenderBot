@@ -60,3 +60,8 @@ UPDATE_INTERVAL_SECONDS = 5 * 60  # Интервал обновления: 10 м
 CHECK_ACTIVE_SUBSCRIPTIONS_INTERVAL = 1 # In hours
 
 KEYWORD_LIMIT_NOTIFICATION_COOLDOWN_HOURS = 1 # In hours
+
+PROXY_MAX_ERROR_COUNT = 5 # Сколько последовательных ошибок прокси выдержит до "бана"
+PROXY_COOLDOWN_TIME = 1200 # Время "отдыха" прокси в секундах (20 минут)
+PROXY_MANAGER_MAX_WAIT_TIME = 900 # Максимальное время ожидания, если все прокси недоступны (15 минут)
+PROXY_RELOAD_PROXIES_INTERVAL = 300 # Как часто перезагружать список прокси из БД в секундах (5 минут)

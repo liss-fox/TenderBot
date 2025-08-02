@@ -261,6 +261,19 @@ def init_db():
     )
     """)
 
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS proxies (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            proxy_url TEXT NOT NULL UNIQUE,          -- URL прокси (например, http://user:pass@ip:port)
+            is_active BOOLEAN NOT NULL DEFAULT 1,    -- Активен ли прокси (1 - да, 0 - нет). Можно временно отключить вручную.
+            error_count INTEGER NOT NULL DEFAULT 0,  -- Количество последовательных ошибок
+            last_used_at REAL,                       -- Время последнего успешного использования (Unix timestamp)
+            banned_until REAL,                       -- Время, до которого прокси "забанен" (Unix timestamp), если он не работает
+            priority INTEGER NOT NULL DEFAULT 0,     -- Приоритет прокси (можно использовать для более дорогих/надежных прокси)
+            expires_at REAL                          -- Дата истечения срока действия прокси (Unix timestamp)
+    )
+    """)
+
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_categories_parent_id ON categories(parent_id);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_filters_user_id ON filters(user_id);")
 
@@ -1116,38 +1129,42 @@ async def get_user_favorites(user_id: int) -> List[Dict]:
 
 ############################
 
-def save_tender_enrichment(items: list[dict], tender_type: str):
+async def save_tender_enrichment(items: list[dict], tender_type: str):
+    if not items:
+        return
+        
     if tender_type not in ("lot", "announcement"):
         raise ValueError(f"Некорректный тип tender_type: {tender_type}")
-
-    conn = sqlite3.connect("main.db")
-    cursor = conn.cursor()
-
-    for item in items:
-        try:
-            cursor.execute("""
-                INSERT INTO tender_details (tender_id, tender_type, region_code, region_name, region_info, signs)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(tender_id) DO UPDATE SET
-                    region_code = excluded.region_code,
-                    region_name = excluded.region_name,
-                    region_info = excluded.region_info,
-                    tender_type = excluded.tender_type,
-                    signs = excluded.signs
-            """, (
-                item["id"],
-                tender_type,
-                item.get("region_code", ""),
-                item.get("region_name", ""),
-                item.get("region_info", ""),
-                item.get("signs", "")
-            ))
-        except Exception as e:
-            log(f"[DB] Ошибка при вставке/обновлении enrichment для ID={item['id']}: {e}")
-
-    conn.commit()
-    conn.close()
-    log(f"[DB] Успешно записано {len(items)} записей в tender_details.")
+    
+    try:
+        async with aiosqlite.connect("main.db") as db:
+            async with db.cursor() as cursor:
+                for item in items:
+                    await cursor.execute("""
+                        INSERT INTO tender_details (tender_id, tender_type, region_code, region_name, region_info, signs)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(tender_id) DO UPDATE SET
+                            region_code = excluded.region_code,
+                            region_name = excluded.region_name,
+                            region_info = excluded.region_info,
+                            tender_type = excluded.tender_type,
+                            signs = excluded.signs
+                    """, (
+                        item["id"],
+                        tender_type,
+                        item.get("region_code", ""),
+                        item.get("region_name", ""),
+                        item.get("region_info", ""),
+                        item.get("signs", "")
+                    ))
+            
+            # Асинхронный коммит
+            await db.commit()
+        
+        log(f"[DB] Успешно записано {len(items)} записей в tender_details.")
+        
+    except Exception as e:
+        log(f"[DB] Критическая ошибка при записи в tender_details: {e}", level="error")
 
 
 async def add_filter_region(filter_id: int, region_code: str) -> bool:

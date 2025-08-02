@@ -8,6 +8,8 @@ import re
 import os
 import time
 
+from proxy_manager import ProxyManager
+
 from logger import log, parsing_log
 from config import (
     MAX_RETRIES, 

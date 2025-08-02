@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from typing import Optional, Dict, List, Any, Callable, Set
 from logger import log
 
-DATABASE_NAME = "/home/user/Documents/Projects/mybot/main.db"
+DATABASE_NAME = "main.db"
 
 def with_db_connection(func: Callable[..., Any]) -> Callable[..., Any]:
     async def wrapper(*args: Any, **kwargs: Any) -> Any:

@@ -23,11 +23,13 @@ from handlers.subscriptions.buy_subscription import buy_subscription_router
 from handlers.subscriptions.change_subscription import change_subscription_router
 from handlers.subscriptions.renew_subscription import renew_subscription_router
 from handlers.subscriptions.subscription_menu import subscription_menu_router
+from download_goszakup_spec import download_spec_router
 
 from keyboards import get_menu, admin_menu
 from middlewares import UserCheckMiddleware
 
 from parcer_runner import run_parcer_loop
+from proxy_manager import ProxyManager
 from subscription_cleaner import run_subscription_deactivation_logic
 
 
@@ -44,6 +46,7 @@ dp.include_router(buy_subscription_router)
 dp.include_router(change_subscription_router)
 dp.include_router(renew_subscription_router)
 dp.include_router(subscription_menu_router)
+dp.include_router(download_spec_router)
 
 
 log("[✅] Бот создан")
@@ -67,6 +70,13 @@ async def start_handler(message: Message, state: FSMContext):
 
 # Точка входа
 async def main():
+    global proxy_manager
+
+    log("[⚙️] Инициализация ProxyManager...")
+    proxy_manager = ProxyManager() # Создаем экземпляр (синхронно)
+    await proxy_manager.async_init() # Асинхронно инициализируем его
+    log("[⚙️] ProxyManager инициализирован и готов к работе.")
+
     scheduler = AsyncIOScheduler()
 
     scheduler.add_job(

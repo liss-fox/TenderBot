@@ -8,6 +8,7 @@ from config import ADMIN_IDS, KEYWORD_LIMIT_NOTIFICATION_COOLDOWN_HOURS
 from logger import log
 from typing import Optional, Dict, Any, Union, List
 from datetime import datetime, timedelta
+import time
 
 NOTIFICATION_TYPE_KEYWORD_LIMIT = "keyword_limit_exceeded"
 
@@ -281,3 +282,63 @@ async def send_subscription_expired_notification(bot: Bot, user_telegram_id: int
         log(f"INFO: Уведомление об истечении подписки успешно отправлено пользователю {user_telegram_id}.", level="info")
     except Exception as e:
         log(f"ERROR: Не удалось отправить уведомление об истечении подписки пользователю {user_telegram_id}: {e}", level="error")
+
+
+async def notify_admin_about_proxy_cooldown(bot: Bot, proxy_url: str, error_count: int, cooldown_end_time: float):
+    """
+    Уведомляет админов, что конкретный прокси отправлен на кулдаун.
+    """
+    message_to_admins = (
+        f"⚠️ Прокси отправлен на кулдаун!\n"
+        f"Адрес: `{proxy_url}`\n"
+        f"Причина: Достигнуто {error_count} ошибок.\n"
+        f"Снова будет доступен: `{time.ctime(cooldown_end_time)}`"
+    )
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(
+                chat_id=admin_id,
+                text=message_to_admins,
+                parse_mode="Markdown"
+            )
+        except Exception as e:
+            log(f"Ошибка при отправке уведомления админу {admin_id} о кулдауне прокси {proxy_url}: {e}", level="error")
+
+
+async def notify_admin_all_proxies_down(bot: Bot, proxies_info: List[dict]):
+    """
+    Уведомляет админов о критической ситуации, когда все прокси в пуле недоступны.
+    """
+    proxy_list_text = ""
+    for proxy in proxies_info:
+        proxy_url = proxy.get('proxy_url', 'Неизвестный адрес')
+        error_count = proxy.get('error_count', 0)
+        expires_at = proxy.get('expires_at', 0)
+        banned_until = proxy.get('banned_until', 0)
+        
+        status_text = "Доступен"
+        if banned_until > time.time():
+            status_text = f"На кулдауне до {time.ctime(banned_until)}"
+        elif expires_at <= time.time():
+            status_text = "Срок действия истёк"
+        elif error_count > 0:
+            status_text = f"Ошибок: {error_count}"
+
+        proxy_list_text += f" - `{proxy_url}`: {status_text}\n"
+
+    message_to_admins = (
+        f"🚨 КРИТИЧЕСКАЯ ОШИБКА: Все прокси в пуле недоступны!\n"
+        f"Бот не сможет выполнять запросы, требующие прокси.\n\n"
+        f"Текущий статус прокси:\n"
+        f"{proxy_list_text}"
+        f"\nНеобходим срочный ручной мониторинг."
+    )
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(
+                chat_id=admin_id,
+                text=message_to_admins,
+                parse_mode="Markdown"
+            )
+        except Exception as e:
+            log(f"Ошибка при отправке критического уведомления админу {admin_id} о сбое прокси: {e}", level="error")

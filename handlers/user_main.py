@@ -6,7 +6,6 @@ from aiogram.types import CallbackQuery, Message, InlineKeyboardMarkup, InlineKe
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.filters import StateFilter
-from aiogram.exceptions import TelegramBadRequest
 from bot_instance import bot
 from logger import log
 from config import ADMIN_IDS
@@ -45,7 +44,6 @@ from db_mitwork_parcer import (
     get_mitwork_announcement_by_id
 )
 from filter import find_and_show_initial_matches
-from html_parser import get_specification_file
 from regions_dict import REGION_CODES
 
 
@@ -836,93 +834,4 @@ async def region_page_callback(callback: CallbackQuery):
     keyboard = await get_region_filter_keyboard(filter_id=filter_id, page=page)
     await callback.message.edit_reply_markup(reply_markup=keyboard)
     await callback.answer()
-
-#######################################################
-
-
-@user_router.callback_query(F.data.startswith("get_spec:"))
-async def handle_get_spec(callback: CallbackQuery, bot):
-    tender_id = callback.data.split(":")[1]
-    
-    stages = {
-        "cookies": {"text": "Получение куки", "icon": "⚪️"},
-        "page_load": {"text": "Загрузка страницы документов", "icon": "⚪️"},
-        "file_search": {"text": "Поиск технической спецификации", "icon": "⚪️"},
-        "modal_fetch": {"text": "Загрузка списка файлов", "icon": "⚪️"},
-        "url_extract": {"text": "Извлечение ссылки на файл", "icon": "⚪️"},
-        "download": {"text": "Скачивание файла", "icon": "⚪️"},
-        "send": {"text": "Отправка файла", "icon": "⚪️"},
-    }
-
-    def generate_progress_text(current_stage_key=None, final_message: str | None = None):
-        if final_message:
-            return final_message
-
-        lines = [f"📊 **Статус загрузки спецификации для тендера** `{tender_id}`:\n"]
-        for key, stage in stages.items():
-            icon = stage["icon"]
-            if key == current_stage_key:
-                icon = "🔄"
-            lines.append(f"{icon} {stage['text']}")
-        return "\n".join(lines)
-
-    progress_msg = await callback.message.answer(
-        generate_progress_text(current_stage_key="cookies"),
-        parse_mode="Markdown"
-    )
-
-    async def progress_update(stage_key: str | None = None, status_icon: str = "🔄", message_override: str | None = None):
-        if message_override: 
-            new_text = message_override
-        else: 
-            if stage_key in stages:
-                if status_icon == "✅" or status_icon == "❌":
-                     stages[stage_key]["icon"] = status_icon
-            new_text = generate_progress_text(current_stage_key=stage_key if status_icon == "🔄" else None)
-        
-        try:
-            await bot.edit_message_text(
-                chat_id=callback.from_user.id,
-                message_id=progress_msg.message_id,
-                text=new_text,
-                parse_mode="Markdown"
-            )
-        except TelegramBadRequest as e:
-            if "message is not modified" not in str(e):
-                log(f"[SPEC] Ошибка при редактировании сообщения: {e}", level="warning")
-            pass
-        except Exception as e:
-            log(f"[SPEC] Неизвестная ошибка при редактировании сообщения: {e}", level="error")
-            pass
-
-    file_path = None
-    try:
-        # Вызываем get_specification_file, передавая в нее нашу progress_update
-        file_path = await get_specification_file(tender_id, progress_callback=progress_update)
-
-        if not file_path or not os.path.exists(file_path):
-            # Этап уже был помечен как ошибка внутри get_specification_file
-            await progress_update(message_override=f"❌ **Не удалось получить спецификацию для тендера** `{tender_id}`. Возможно, она отсутствует или произошла ошибка.")
-            return
-
-        await progress_update("send", "🔄") # Помечаем "Отправка файла" как текущий
-        document = FSInputFile(file_path)
-        await bot.send_document(chat_id=callback.from_user.id, document=document)
-        
-        await progress_update("send", "✅") # Помечаем "Отправка файла" как завершенный
-        await progress_update(message_override=f"✅ **Спецификация для тендера** `{tender_id}` **успешно отправлена!**")
-
-    except Exception as e:
-        log(f"[SPEC] Ошибка при отправке спецификации для ID={tender_id}: {e}", level="error")
-        current_stage = next((s for s_key, s in stages.items() if s["icon"] == "🔄"), None)
-        if current_stage:
-            current_stage_key = next((k for k, s in stages.items() if s["text"] == current_stage["text"]), None)
-            if current_stage_key:
-                await progress_update(current_stage_key, "❌")
-        
-        await progress_update(message_override=f"⚠️ **Произошла ошибка при получении спецификации для тендера** `{tender_id}`. Пожалуйста, попробуйте еще раз позже.")
-
-    finally:
-        if file_path and os.path.exists(file_path):
-            os.remove(file_path)
 
