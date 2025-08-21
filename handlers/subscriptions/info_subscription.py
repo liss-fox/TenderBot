@@ -83,6 +83,19 @@ async def show_my_subscription(update: Message | CallbackQuery, state: FSMContex
     final_response_text = "\n".join(response_parts)
 
     if isinstance(update, CallbackQuery):
-        await update.message.edit_text(final_response_text, parse_mode="Markdown", reply_markup=keyboard)
-    else:
+        message_to_edit = update.message
+        if message_to_edit:
+            try:
+                await message_to_edit.edit_text(final_response_text, parse_mode="Markdown", reply_markup=keyboard)
+            except Exception as e:
+                if "message to edit not found" in str(e):
+                    await message_to_edit.answer(final_response_text, parse_mode="Markdown", reply_markup=keyboard)
+                    log("INFO: Сообщение было удалено, отправлено новое.", level="info")
+                else:
+                    log(f"ERROR: Ошибка при редактировании сообщения: {e}", level="error")
+        else:
+            # Если message_to_edit не существует, просто отправляем новое сообщение
+            await update.answer(final_response_text, parse_mode="Markdown", reply_markup=keyboard)
+            
+    else: # Если это Message (т.е. обычный текст или команда)
         await update.answer(final_response_text, parse_mode="Markdown", reply_markup=keyboard)

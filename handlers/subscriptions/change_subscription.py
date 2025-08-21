@@ -31,7 +31,7 @@ from utils.subscription_utils import (
     calculate_remaining_value_of_current_subscription,
     activate_subscription_change_for_user
 )
-from handlers.subscriptions.subscription_menu import inform_trial_user_about_upgrade
+from handlers.subscriptions.subscription_menu import inform_trial_user_about_upgrade, handle_subscription_menu
 from notifications import notify_admin_about_payment_proof
 from logger import log
 from states import UserSubscription
@@ -109,7 +109,7 @@ async def change_subscription_plan_handler(callback_query: CallbackQuery, state:
         "Выберите новый тариф (баланс текущей подписки будет учтен):"
     )
 
-    await callback_query.message.answer(text, reply_markup=keyboard, parse_mode="Markdown")
+    await callback_query.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
     await state.set_state(UserSubscription.choosing_change_price)
 
 
@@ -199,7 +199,7 @@ async def confirm_change_subscription_selection_handler(callback: CallbackQuery,
         
         confirmation_keyboard = get_change_no_surcharge_confirmation_keyboard()
 
-        await callback.message.answer(confirmation_text, reply_markup=confirmation_keyboard, parse_mode="Markdown")
+        await callback.message.edit_text(confirmation_text, reply_markup=confirmation_keyboard, parse_mode="Markdown")
         await state.set_state(UserSubscription.confirming_change_purchase) # Переводим в состояние ожидания подтверждения
 
     else:
@@ -215,7 +215,7 @@ async def confirm_change_subscription_selection_handler(callback: CallbackQuery,
 
         keyboard = get_change_purchase_confirmation_keyboard()
 
-        await callback.message.answer(text, reply_markup=keyboard, parse_mode="Markdown")
+        await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
         await state.set_state(UserSubscription.confirming_change_purchase)
 
 @change_subscription_router.callback_query(UserSubscription.confirming_change_purchase, F.data == "change_proceed_to_payment")
@@ -256,8 +256,14 @@ async def change_proceed_to_payment_handler(callback: CallbackQuery, state: FSMC
 @change_subscription_router.callback_query(UserSubscription.confirming_change_purchase, F.data == "change_cancel_purchase")
 @change_subscription_router.callback_query(UserSubscription.waiting_for_change_payment_proof, F.data == "change_cancel_purchase")
 async def change_cancel_purchase_handler(callback: CallbackQuery, state: FSMContext):
+    if callback.message:
+        try:
+            await callback.message.delete()
+        except Exception as e:
+            log(f"WARNING: Не удалось удалить сообщение {callback.message.message_id} в чате {callback.message.chat.id}: {e}", level="warning")
+
     await state.clear()
-    await callback.message.answer("❌ Смена подписки отменена.")
+    await handle_subscription_menu(callback, state)
     await callback.answer()
 
 

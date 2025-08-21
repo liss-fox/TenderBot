@@ -14,7 +14,7 @@ from keyboards import get_trial_upgrade_keyboard
 
 subscription_menu_router = Router()
 
-@subscription_menu_router.message(F.text == "💰 Подписка")
+@subscription_menu_router.message(F.text == "/subscription")
 @subscription_menu_router.callback_query(F.data == "back_to_user_main_subscription_menu")
 async def handle_subscription_menu(update: Message | CallbackQuery, state: FSMContext):
     if isinstance(update, CallbackQuery):

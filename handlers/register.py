@@ -6,7 +6,6 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from states import Registration
 from db import add_user
 from handlers.admin import notify_admin
-from keyboards import get_menu
 
 register_router = Router()
 

@@ -1,5 +1,6 @@
 import asyncio
 import aiohttp
+import time
 from typing import Set, List, Dict, Any, Optional, Tuple
 from config import BASE_URL_LOTS, HEADERS, GOSZAKUP_BATCH_SIZE, TARGET_LOTS_COUNT, PRIMARY_IMPORT_THRESHOLD, ID_CHECK_LIMIT, \
     BASE_URL_ANNOUNCEMENTS, GOSZAKUP_TARGET_ANNOUNCEMENTS_COUNT, PAGES_TO_FETCH, REQUEST_DELAY_SECONDS, ENABLE_UPDATE_LOTS_LOGS, \
@@ -170,24 +171,29 @@ async def update_lots(bot):
 
 async def fetch_announcements_async(page):
     params = {"limit": GOSZAKUP_BATCH_SIZE, "page": page}
-    url = BASE_URL_ANNOUNCEMENTS # Использовать BASE_URL_ANNOUNCEMENTS
+    url = BASE_URL_ANNOUNCEMENTS
     for attempt in range(1, MAX_RETRIES + 1):
         try:
+            log(f"[FETCH] Запрос страницы {page}. Попытка {attempt} из {MAX_RETRIES}. URL: {url} | Timeout: {10 * attempt}s", level="info")
+            start_time = time.time()
             async with aiohttp.ClientSession() as session:
-                async with session.get(url, headers=HEADERS, params=params, timeout=10) as resp:
+                async with session.get(url, headers=HEADERS, params=params, timeout=10) as resp: # Здесь можно увеличить таймаут
                     resp.raise_for_status()
-                    json_data = await resp.json() # Сначала ожидаем результат JSON
-                    return json_data.get("items", []) # Теперь вызываем .get() на полученном словаре
+                    json_data = await resp.json()
+                    end_time = time.time()
+                    log(f"[FETCH] Запрос страницы {page} успешен. Время: {end_time - start_time:.2f}s", level="info")
+                    return json_data.get("items", [])
         except asyncio.TimeoutError:
-            log(f"[FETCH_ANNOUNCEMENTS] Таймаут при запросе страницы {page} (попытка {attempt})", level="warning")
+            log(f"[FETCH] Таймаут при запросе страницы {page}. Попытка {attempt}.", level="warning")
         except aiohttp.ClientError as e:
-            log(f"[FETCH_ANNOUNCEMENTS] Ошибка клиента при запросе страницы {page}: {e} (попытка {attempt})", level="warning")
+            log(f"[FETCH] Ошибка клиента при запросе страницы {page}: {e}. Попытка {attempt}.", level="warning")
         except Exception as e:
-            log(f"[FETCH_ANNOUNCEMENTS] Неожиданная ошибка при запросе страницы {page}: {e} (попытка {attempt})", level="error")
+            log(f"[FETCH] Неожиданная ошибка при запросе страницы {page}: {e}. Попытка {attempt}.", level="error")
 
         if attempt < MAX_RETRIES:
             await asyncio.sleep(RETRY_DELAY * attempt)
-    log(f"[FETCH_ANNOUNCEMENTS] Не удалось получить страницу {page} после {MAX_RETRIES} попыток", level="error")
+
+    log(f"[FETCH] Не удалось получить страницу {page} после {MAX_RETRIES} попыток.", level="error")
     return []
 
 

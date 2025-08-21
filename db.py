@@ -8,308 +8,324 @@ from typing import Set, List, Dict, Any, Optional, Tuple
 from logger import log
 
 
-def init_db():
-    conn = sqlite3.connect("main.db")
-    cursor = conn.cursor()
+async def init_db_async():
+    async with aiosqlite.connect("main.db") as conn:
+        # Устанавливаем режим WAL для предотвращения блокировок
+        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA foreign_keys = ON;")
 
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            telegram_id INTEGER UNIQUE,
-            first_name TEXT,
-            last_name TEXT,
-            phone TEXT,
-            comment TEXT,
-            is_approved BOOLEAN DEFAULT 0,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
+        # Создание таблицы users
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER UNIQUE,
+                first_name TEXT,
+                last_name TEXT,
+                phone TEXT,
+                comment TEXT,
+                is_approved BOOLEAN DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS filters (
+        # Создание таблицы filters
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS filters (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                name TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(user_id) REFERENCES users(id)
+            )
+        """)
+
+        # Создание таблицы filter_keywords
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS filter_keywords (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filter_id INTEGER NOT NULL,
+                keyword TEXT NOT NULL,
+                FOREIGN KEY(filter_id) REFERENCES filters(id)
+            )
+        """)
+        await conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_filter_keyword_unique ON filter_keywords(filter_id, keyword);")
+
+        # Создание таблицы categories
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS categories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT UNIQUE,
+                name_ru TEXT,
+                parent_id INTEGER,
+                FOREIGN KEY(parent_id) REFERENCES categories(id)
+            )
+        """)
+
+        # Создание таблицы lots
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS lots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                lot_id INTEGER,
+                lot_number TEXT,
+                trd_buy_number_anno TEXT,
+                name_ru TEXT,
+                description_ru TEXT,
+                customer_name_ru TEXT,
+                amount REAL,
+                count INTEGER,
+                dumping INTEGER,
+                ref_lot_status_id INTEGER,
+                UNIQUE(lot_id, lot_number)
+            )
+        """)
+
+        # Создание таблицы announcements
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS announcements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                announcement_id INTEGER UNIQUE,
+                number_anno TEXT,
+                name_ru TEXT,
+                publish_date TEXT,
+                start_date TEXT,
+                end_date TEXT,
+                org_bin TEXT,
+                total_sum REAL,
+                source TEXT
+            )
+        """)
+
+        # Добавление колонки 'source' (безопасно)
+        try:
+            await conn.execute("ALTER TABLE announcements ADD COLUMN source TEXT;")
+        except aiosqlite.OperationalError as e:
+            if "duplicate column name: source" not in str(e):
+                raise e
+
+        # Создание таблицы filter_regions
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS filter_regions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filter_id INTEGER NOT NULL,
+                region_code TEXT NOT NULL,
+                FOREIGN KEY(filter_id) REFERENCES filters(id)
+            )
+        """)
+
+        # Создание таблицы filter_amounts
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS filter_amounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filter_id INTEGER NOT NULL,
+                min_amount REAL,
+                max_amount REAL,
+                FOREIGN KEY(filter_id) REFERENCES filters(id)
+            )
+        """)
+
+        # Создание таблицы shown_announcements
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS shown_announcements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                announcement_id INTEGER NOT NULL,
+                filter_id INTEGER NOT NULL,
+                filter_keyword TEXT NOT NULL,
+                operation_id INTEGER NOT NULL,
+                shown_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(announcement_id) REFERENCES announcements(announcement_id)
+            )
+        """)
+
+        # Создание таблицы shown_lots
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS shown_lots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                lot_id INTEGER NOT NULL,
+                filter_id INTEGER NOT NULL,
+                filter_keyword TEXT NOT NULL,
+                shown_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(lot_id) REFERENCES lots(lot_id)
+            )
+        """)
+        await conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_lot_filter_keyword ON shown_lots(lot_id, filter_id, filter_keyword);")
+
+        # Создание таблицы favorites
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS favorites (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                match_id INTEGER NOT NULL,
+                match_type TEXT NOT NULL CHECK(match_type IN ('lot', 'announcement')),
+                user_id INTEGER NOT NULL,
+                added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # Создание таблицы tender_details
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS tender_details (
+                id INTEGER PRIMARY KEY,
+                tender_id INTEGER NOT NULL,
+                tender_type TEXT NOT NULL CHECK(tender_type IN ('lot', 'announcement')),
+                region_info TEXT,
+                region_code TEXT,
+                region_name TEXT,
+                signs TEXT
+            )
+        """)
+        await conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tender_details_tender_id ON tender_details(tender_id);")
+
+        # Создание таблицы subscription_types
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS subscription_types (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                word_limit INTEGER NOT NULL,
+                description TEXT
+            )
+        """)
+
+        # Создание таблицы subscription_prices
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS subscription_prices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subscription_type_id INTEGER NOT NULL,
+                duration_days INTEGER NOT NULL,
+                price INTEGER NOT NULL,
+                is_active BOOLEAN DEFAULT 1,
+                FOREIGN KEY (subscription_type_id) REFERENCES subscription_types(id)
+            )
+        """)
+
+        # Создание таблицы subscriptions
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS subscriptions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                subscription_type_id INTEGER NOT NULL,
+                bought_price_amount REAL NOT NULL,
+                bought_duration_days INTEGER NOT NULL,
+                start_date DATETIME NOT NULL,
+                end_date DATETIME NOT NULL,
+                is_active BOOLEAN NOT NULL DEFAULT 1,
+                operation_type TEXT NOT NULL DEFAULT 'purchase',
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (subscription_type_id) REFERENCES subscription_types(id),
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            )
+        """)
+
+        # Создание таблицы pending_operations
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS pending_operations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                operation_type TEXT NOT NULL,
+                target_subscription_price_id INTEGER NOT NULL,
+                amount_to_pay REAL NOT NULL,
+                current_user_subscription_id INTEGER,
+                remaining_value REAL,
+                calculated_duration_days INTEGER,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id),
+                FOREIGN KEY (target_subscription_price_id) REFERENCES subscription_prices(id)
+            )
+        """)
+
+        # Создание таблицы user_notifications_log
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_notifications_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
-            name TEXT,
+            notification_type_code TEXT NOT NULL,
+            sent_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            status TEXT DEFAULT 'sent',
+            message_hash TEXT,
+            FOREIGN KEY(user_id) REFERENCES users(id),
+            UNIQUE (user_id, notification_type_code, sent_at)
+        )
+        """)
+
+        # Создание таблицы support_tickets
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS support_tickets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_telegram_id INTEGER NOT NULL,
+            user_message_text TEXT NOT NULL,
+            status TEXT DEFAULT 'open',
+            admin_telegram_id INTEGER,
+            admin_reply_text TEXT,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY(user_id) REFERENCES users(id)
+            replied_at DATETIME
         )
-    """)
+        """)
 
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS filter_keywords (
+        # Создание таблицы payment_cards
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS payment_cards (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            filter_id INTEGER NOT NULL,
-            keyword TEXT NOT NULL,
-            FOREIGN KEY(filter_id) REFERENCES filters(id)
-        )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS categories (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            code TEXT UNIQUE,
-            name_ru TEXT,
-            parent_id INTEGER,
-            FOREIGN KEY(parent_id) REFERENCES categories(id)
-        )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS shown_lots (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            lot_id INTEGER NOT NULL,
-            filter_id INTEGER NOT NULL,
-            filter_keyword TEXT NOT NULL,
-            shown_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY(lot_id) REFERENCES lots(lot_id)
-        )
-    """)
-
-    cursor.execute("""   
-        CREATE TABLE IF NOT EXISTS shown_announcements (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            announcement_id INTEGER NOT NULL,
-            filter_id INTEGER NOT NULL,
-            filter_keyword TEXT NOT NULL,
-            shown_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY(announcement_id) REFERENCES announcements(announcement_id)
-        )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS lots (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, -- внутренний уникальный ID
-            lot_id INTEGER,                       -- внешний ID из API (неуникален)
-            lot_number TEXT,
-            trd_buy_number_anno TEXT,
-            name_ru TEXT,
-            description_ru TEXT,
-            customer_name_ru TEXT,
-            amount REAL,
-            count INTEGER,
-            dumping INTEGER,
-            ref_lot_status_id INTEGER,
-            UNIQUE(lot_id, lot_number)
-        )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS announcements (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            announcement_id INTEGER UNIQUE,
-            number_anno TEXT,  
-            name_ru TEXT,
-            publish_date TEXT,
-            start_date TEXT,
-            end_date TEXT,
-            org_bin TEXT,
-            total_sum REAL,
-            source TEXT
-        )
-    """)
-
-    try:
-        cursor.execute("ALTER TABLE announcements ADD COLUMN source TEXT;")
-        print("Колонка 'source' добавлена в таблицу 'announcements' (если отсутствовала).")
-    except sqlite3.OperationalError as e:
-        if "duplicate column name: source" in str(e):
-            print("Колонка 'source' уже существует в таблице 'announcements'.")
-        else:
-            raise e
-
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS filter_regions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            filter_id INTEGER NOT NULL,
-            region_code TEXT NOT NULL,
-            FOREIGN KEY(filter_id) REFERENCES filters(id)
-        )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS favorites (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            match_id INTEGER NOT NULL,
-            match_type TEXT NOT NULL CHECK(match_type IN ('lot', 'announcement')),
-            user_id INTEGER NOT NULL,
-            added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS tender_details (
-            id INTEGER PRIMARY KEY,
-            tender_id INTEGER NOT NULL,
-            tender_type TEXT NOT NULL CHECK(tender_type IN ('lot', 'announcement')),
-            region_info TEXT,
-            region_code TEXT,
-            region_name TEXT,
-            signs TEXT
-        )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS subscription_types (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            code TEXT UNIQUE NOT NULL,                -- например: 'basic', 'premium'
-            name TEXT NOT NULL,                       -- человекочитаемое название
-            word_limit INTEGER NOT NULL,              -- лимит ключевых слов
-            description TEXT
-        )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS subscription_prices (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            subscription_type_id INTEGER NOT NULL,
-            duration_days INTEGER NOT NULL,
-            price INTEGER NOT NULL,
+            bank_name TEXT NOT NULL,
+            card_number TEXT NOT NULL,
             is_active BOOLEAN DEFAULT 1,
-            FOREIGN KEY (subscription_type_id) REFERENCES subscription_types(id)
-        )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS subscriptions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            subscription_type_id INTEGER NOT NULL,
-            bought_price_amount REAL NOT NULL,
-            bought_duration_days INTEGER NOT NULL,
-            start_date DATETIME NOT NULL,
-            end_date DATETIME NOT NULL,
-            is_active BOOLEAN NOT NULL DEFAULT 1,
-            operation_type TEXT NOT NULL DEFAULT 'purchase',
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (subscription_type_id) REFERENCES subscription_types(id),
-            FOREIGN KEY (user_id) REFERENCES users(id)
+            updated_at DATETIME
         )
-    """)
+        """)
+
+        # Создание таблицы mitwork_lots
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS mitwork_lots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                lot_id TEXT NOT NULL UNIQUE,
+                announcement_id TEXT NOT NULL,
+                name_ru TEXT,
+                region_name TEXT,
+                region_code TEXT,
+                lot_link TEXT,
+                lot_number TEXT,
+                lot_sum REAL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (announcement_id) REFERENCES announcements(announcement_id) ON DELETE CASCADE
+            )
+        """)
+
+        # Создание таблицы proxies
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS proxies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                proxy_url TEXT NOT NULL UNIQUE,
+                is_active BOOLEAN NOT NULL DEFAULT 1,
+                error_count INTEGER NOT NULL DEFAULT 0,
+                last_used_at REAL,
+                banned_until REAL,
+                priority INTEGER NOT NULL DEFAULT 0,
+                expires_at REAL
+            )
+        """)
+
+        # Создание индексов
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_categories_parent_id ON categories(parent_id);")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_filters_user_id ON filters(user_id);")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_shown_lots_user_id ON shown_lots(user_id);")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_shown_lots_filter_id ON shown_lots(filter_id);")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_shown_lots_lot_id ON shown_lots(lot_id);")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_shown_announcements_user_id ON shown_announcements(user_id);")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_shown_announcements_filter_id ON shown_announcements(filter_id);")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_shown_announcements_announcement_id ON shown_announcements(announcement_id);")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_lots_lot_id ON lots(lot_id);")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_lots_name_ru ON lots(name_ru);")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_lots_description_ru ON lots(description_ru);")
+        await conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_announcements_announcement_id ON announcements(announcement_id);")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_announcements_name_ru ON announcements(name_ru);")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_mitwork_lots_announcement_id ON mitwork_lots (announcement_id);")
+
+        await conn.commit()
 
 
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS pending_operations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            operation_type TEXT NOT NULL,
-            target_subscription_price_id INTEGER NOT NULL,
-            amount_to_pay REAL NOT NULL,
-            current_user_subscription_id INTEGER,
-            remaining_value REAL,
-            calculated_duration_days INTEGER,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (user_id) REFERENCES users(id),
-            FOREIGN KEY (target_subscription_price_id) REFERENCES subscription_prices(id)
-        )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS user_notifications_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER NOT NULL,                   -- Внутренний ID пользователя (FOREIGN KEY на users.id)
-        notification_type_code TEXT NOT NULL,       -- Код типа уведомления (например: 'keyword_limit_exceeded', 'sub_expiring_3d', 'trial_ended')
-        sent_at DATETIME DEFAULT CURRENT_TIMESTAMP, -- Дата и время отправки уведомления
-        status TEXT DEFAULT 'sent',                 -- Статус отправки ('sent', 'failed', 'skipped_cooldown', 'read') - опционально
-        message_hash TEXT,                          -- Хеш сообщения для предотвращения повтора одинаковых сообщений - опционально
-        FOREIGN KEY(user_id) REFERENCES users(id),
-        UNIQUE (user_id, notification_type_code, sent_at) -- Опционально, чтобы не было дубликатов для одного типа за один момент
-    )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS support_tickets (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_telegram_id INTEGER NOT NULL,
-        user_message_text TEXT NOT NULL,
-        status TEXT DEFAULT 'open', -- Статус тикета: 'open', 'in_progress', 'closed'
-        admin_telegram_id INTEGER, -- ID админа, который взял тикет или ответил
-        admin_reply_text TEXT,
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-        replied_at DATETIME -- Время ответа админа
-    )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS payment_cards (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        bank_name TEXT NOT NULL,
-        card_number TEXT NOT NULL,
-        is_active BOOLEAN DEFAULT 1,
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-        updated_at DATETIME
-    )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS mitwork_lots (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            lot_id TEXT NOT NULL UNIQUE,       -- ИЗМЕНЕНО: mitwork_lot_id переименовано в lot_id
-            announcement_id TEXT NOT NULL,
-            name_ru TEXT,                      -- ИЗМЕНЕНО: description_ru переименовано в name_ru
-            region_name TEXT,
-            region_code TEXT,
-            lot_link TEXT,
-            lot_number TEXT,
-            lot_sum REAL,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (announcement_id) REFERENCES announcements(announcement_id) ON DELETE CASCADE
-    )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS proxies (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            proxy_url TEXT NOT NULL UNIQUE,          -- URL прокси (например, http://user:pass@ip:port)
-            is_active BOOLEAN NOT NULL DEFAULT 1,    -- Активен ли прокси (1 - да, 0 - нет). Можно временно отключить вручную.
-            error_count INTEGER NOT NULL DEFAULT 0,  -- Количество последовательных ошибок
-            last_used_at REAL,                       -- Время последнего успешного использования (Unix timestamp)
-            banned_until REAL,                       -- Время, до которого прокси "забанен" (Unix timestamp), если он не работает
-            priority INTEGER NOT NULL DEFAULT 0,     -- Приоритет прокси (можно использовать для более дорогих/надежных прокси)
-            expires_at REAL                          -- Дата истечения срока действия прокси (Unix timestamp)
-    )
-    """)
-
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_categories_parent_id ON categories(parent_id);")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_filters_user_id ON filters(user_id);")
-
-    # Для shown_lots
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_shown_lots_user_id ON shown_lots(user_id);")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_shown_lots_filter_id ON shown_lots(filter_id);")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_shown_lots_lot_id ON shown_lots(lot_id);")
-    cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_lot_filter_keyword ON shown_lots(lot_id, filter_id, filter_keyword);")
-
-    # Для shown_announcements
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_shown_announcements_user_id ON shown_announcements(user_id);")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_shown_announcements_filter_id ON shown_announcements(filter_id);")
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_shown_announcements_announcement_id ON shown_announcements(announcement_id);")
-    cursor.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_announcement_filter_keyword ON shown_announcements(announcement_id, filter_id, filter_keyword);")
-
-    # Для lots
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_lots_lot_id ON lots(lot_id);")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_lots_name_ru ON lots(name_ru);")  # для поиска по ключевым словам
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_lots_description_ru ON lots(description_ru);")
-    cursor.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_announcements_announcement_id ON announcements(announcement_id);")
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_announcements_name_ru ON announcements(name_ru);")  # для поиска по ключевым словам
-    cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_filter_keyword_unique ON filter_keywords(filter_id, keyword);")
-
-    cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tender_details_tender_id ON tender_details(tender_id);")
-
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_mitwork_lots_announcement_id ON mitwork_lots (announcement_id);")
-
-    cursor.execute("PRAGMA foreign_keys = ON")
-
-
-    conn.commit()
-    conn.close()
 
 ################User-Admin Functions###################
 
@@ -769,11 +785,20 @@ async def add_keywords_to_filter_batch(filter_id: int, keywords: List[str]) -> b
         return True
     try:
         async with aiosqlite.connect("main.db") as db:
-            data_to_insert = [(filter_id, kw) for kw in keywords]
-            await db.executemany("INSERT OR IGNORE INTO filter_keywords (filter_id, keyword) VALUES (?, ?)", data_to_insert)
+            cursor = await db.cursor()
+            
+            # Приводим слова к нижнему регистру перед вставкой
+            data_to_insert = [(filter_id, kw.lower()) for kw in keywords]
+            
+            await cursor.executemany("INSERT OR IGNORE INTO filter_keywords (filter_id, keyword) VALUES (?, ?)", data_to_insert)
+            
+            rows_inserted = cursor.rowcount
             await db.commit()
-            log(f"Массово добавлены/обновлены {len(keywords)} ключевых слов к фильтру {filter_id}.", level="info")
+            
+            log(f"Массово добавлено {rows_inserted} ключевых слов (из {len(keywords)} попыток) к фильтру {filter_id}.", level="info")
+            
             return True
+            
     except aiosqlite.Error as e:
         log(f"ОШИБКА при массовом добавлении ключевых слов к фильтру {filter_id}: {e}", level="error")
         return False
@@ -782,7 +807,10 @@ async def remove_keyword_from_filter(filter_id: int, keyword: str):
     try:
         async with aiosqlite.connect("main.db") as conn:
             cursor = await conn.cursor()
-            await cursor.execute("DELETE FROM filter_keywords WHERE filter_id = ? AND keyword = ?", (filter_id, keyword))
+            await cursor.execute(
+                "DELETE FROM filter_keywords WHERE filter_id = ? AND LOWER(keyword) = ?", 
+                (filter_id, keyword)
+            )
             await conn.commit()
             log(f"DB: Удалено ключевое слово '{keyword}' из фильтра {filter_id}.", level="debug")
     except Exception as e:
@@ -919,9 +947,15 @@ async def add_shown_announcement(conn: aiosqlite.Connection, user_id: int, annou
             INSERT OR IGNORE INTO shown_announcements (user_id, announcement_id, filter_id, filter_keyword, shown_at)
             VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
         """, (user_id, announcement_id, filter_id, keyword))
-        return cursor.lastrowid
+
+        if cursor.lastrowid is not None:
+            if cursor.lastrowid > 0:
+                return cursor.lastrowid
+            else:
+                return None
+            
     except Exception as e:
-        log(f"[ERROR] Ошибка при подготовке вставки shown_announcement для объявления {announcement_id}: {e}", level="error")
+        log(f"[ERROR] Ошибка при вставке shown_announcement для объявления {announcement_id}: {e}", level="error")
         return None
 
 def get_shown_lots_by_filter_id(user_id: int, filter_id: int):
@@ -941,7 +975,23 @@ def get_shown_lots_by_filter_id(user_id: int, filter_id: int):
 
     return [{"id": row["id"], "title": row["title"], "type": "lot", "shown_at": row["shown_at"]} for row in rows]
 
-async def get_shown_announcements_by_filter_id(user_id: int, filter_id: int) -> List[Dict]:
+async def get_total_shown_announcements_count(user_id: int, filter_id: int) -> int:
+    async with aiosqlite.connect("main.db") as db:
+        cursor = await db.execute("""
+            SELECT
+                COUNT(s.announcement_id)
+            FROM
+                shown_announcements s
+            WHERE
+                s.user_id = ? AND s.filter_id = ?
+        """, (user_id, filter_id))
+        row = await cursor.fetchone()
+        if row:
+            return row[0]
+        return 0 
+
+async def get_shown_announcements_by_filter_id(user_id: int, filter_id: int, page: int, items_per_page: int) -> List[Dict]:
+    offset = (page - 1) * items_per_page
     async with aiosqlite.connect("main.db") as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute("""
@@ -958,8 +1008,8 @@ async def get_shown_announcements_by_filter_id(user_id: int, filter_id: int) -> 
                 s.user_id = ? AND s.filter_id = ?
             ORDER BY
                 s.shown_at DESC
-            LIMIT 50
-        """, (user_id, filter_id))
+            LIMIT ? OFFSET ?
+        """, (user_id, filter_id, items_per_page, offset))
         rows = await cursor.fetchall()
         return [
             {
@@ -972,60 +1022,92 @@ async def get_shown_announcements_by_filter_id(user_id: int, filter_id: int) -> 
             for row in rows
         ]
 
-async def save_matches_to_shown_tables(user_id: int, filter_id: int, matched_items: List[Dict]):
+async def save_matches_to_shown_tables_optimized(user_id: int, filter_id: int, matched_items: List[Dict], operation_id: int):
     if not matched_items:
-        log(f"DEBUG: save_matches_to_shown_tables: Нет совпадений для сохранения для user_id {user_id}, filter_id {filter_id}.", level="debug")
-        return
+        log(f"DEBUG: Нет совпадений для сохранения для user_id {user_id}, filter_id {filter_id}.", level="debug")
+        return 0
 
     try:
         async with aiosqlite.connect("main.db") as conn:
+            data_to_save = []
             for item in matched_items:
-                item_type = item["type"] # 'announcement' или 'lot'
-                item_id_to_save = item["item_id_for_shown_table"] # ID для сохранения (announcement_id или lot_id)
-                keyword = item["keyword"] # Ключевое слово, по которому совпало
+                item_id_to_save = item["item_id_for_shown_table"]
+                keyword = item["keyword"]
+                # Добавляем operation_id в список данных для сохранения
+                data_to_save.append((user_id, item_id_to_save, filter_id, keyword, operation_id))
 
-                if item_type == "lot":
-                    await add_shown_lot(conn, user_id, item_id_to_save, filter_id, keyword) 
-                elif item_type == "announcement":
-                    await add_shown_announcement(conn, user_id, item_id_to_save, filter_id, keyword)    
-                else:
-                    log(f"WARNING: Неизвестный тип элемента '{item_type}' для сохранения в показанные таблицы. Пропускаем.", level="warning")
+            cursor = await conn.cursor()
+            await cursor.executemany("""
+                INSERT INTO shown_announcements 
+                (user_id, announcement_id, filter_id, filter_keyword, operation_id, shown_at)
+                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            """, data_to_save)
+            
+            rows_inserted = cursor.rowcount
+            await conn.commit()
+            log(f"INFO: Успешно сохранено {rows_inserted} совпадений для user_id {user_id}, filter_id {filter_id}.", level="info")
+            return rows_inserted
 
-            await conn.commit() # Коммит всех операций в рамках одной транзакции
-            log(f"INFO: save_matches_to_shown_tables: Успешно сохранено {len(matched_items)} совпадений для user_id {user_id}, filter_id {filter_id}.", level="info")
     except Exception as e:
         log(f"[ERROR] Ошибка при пакетном сохранении совпадений для user_id {user_id}, filter_id {filter_id}: {e}", level="error")
+        return 0
 
 
-
-async def save_filtered_items_to_shown_tables_batch(items_to_process: List[Tuple[Dict, int, str]]):
-    db_path = "main.db" # Путь к вашей БД
+async def save_filtered_items_to_shown_tables_batch_optimized(items_to_process: List[Tuple[Dict, int, str]]):
+    db_path = "main.db"
     if not items_to_process:
         log(f"DEBUG: save_filtered_items_to_shown_tables_batch: Нет элементов для сохранения.", level="debug")
-        return
+        return 0
 
+    data_to_save_announcements = []
+    data_to_save_lots = []
+    
+    for item_data, filter_id, keyword in items_to_process:
+        user_id = await get_user_id_by_filter_id(filter_id) 
+        
+        if not user_id:
+            log(f"WARNING: Не удалось получить user_id для filter_id {filter_id} при пакетном сохранении. Пропускаем.", level="warning")
+            continue
+
+        item_type = item_data.get("type")
+        if item_type == "announcement":
+            item_id_to_save = item_data.get("announcement_id")
+            if item_id_to_save:
+                data_to_save_announcements.append((user_id, item_id_to_save, filter_id, keyword))
+        elif item_type == "lot":
+            item_id_to_save = item_data.get("lot_id")
+            if item_id_to_save:
+                data_to_save_lots.append((user_id, item_id_to_save, filter_id, keyword))
+        else:
+            log(f"WARNING: Неизвестный тип элемента '{item_type}' при пакетном сохранении. Пропускаем.", level="warning")
+            
+    total_rows_inserted = 0
     try:
         async with aiosqlite.connect(db_path) as conn:
-            for item_data, filter_id, keyword in items_to_process:
-                user_id = await get_user_id_by_filter_id(filter_id) 
-                
-                if not user_id:
-                    log(f"WARNING: Не удалось получить user_id для filter_id {filter_id} при пакетном сохранении. Пропускаем.", level="warning")
-                    continue
+            if data_to_save_announcements:
+                cursor = await conn.cursor()
+                await cursor.executemany("""
+                    INSERT OR IGNORE INTO shown_announcements (user_id, announcement_id, filter_id, filter_keyword, shown_at)
+                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                """, data_to_save_announcements)
+                total_rows_inserted += cursor.rowcount
 
-                item_type = item_data.get("type")
-                if item_type == "lot":
-                    await add_shown_lot(conn, user_id, item_data["lot_id"], filter_id, keyword) 
-                elif item_type == "announcement":
-                    await add_shown_announcement(conn, user_id, item_data["announcement_id"], filter_id, keyword)
-                else:
-                    log(f"WARNING: Неизвестный тип элемента '{item_type}' при пакетном сохранении.", level="warning")
-            
+            if data_to_save_lots:
+                cursor = await conn.cursor()
+                await cursor.executemany("""
+                    INSERT OR IGNORE INTO shown_lots (user_id, lot_id, filter_id, filter_keyword, shown_at)
+                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                """, data_to_save_lots)
+                total_rows_inserted += cursor.rowcount
+
             await conn.commit()
-            log(f"INFO: save_filtered_items_to_shown_tables_batch: Успешно сохранено {len(items_to_process)} элементов в БД.", level="info")
+            log(f"INFO: save_filtered_items_to_shown_tables_batch: Успешно сохранено {total_rows_inserted} элементов в БД.", level="info")
+            
     except Exception as e:
         log(f"[ERROR] Ошибка при пакетном сохранении отфильтрованных элементов: {e}", level="error")
-        # async with блок автоматически откатит изменения при выходе по исключению
+        return 0
+    
+    return total_rows_inserted
 
 
 
@@ -1414,3 +1496,54 @@ async def has_user_used_trial_subscription(internal_user_id: int) -> bool:
     except aiosqlite.Error as e:
         log(f"DB ERROR: Ошибка при проверке использования пробной подписки для user_id {internal_user_id}: {e}", level="error")
         return True
+
+
+async def save_filter_amounts_to_db(filter_id: int, min_amount: float | None, max_amount: float | None):
+    try:
+        async with aiosqlite.connect("main.db") as db:
+            # Сначала проверяем, существует ли уже запись для этого filter_id
+            async with db.execute("SELECT id FROM filter_amounts WHERE filter_id = ?", (filter_id,)) as cursor:
+                existing_id = await cursor.fetchone()
+
+            if existing_id:
+                # Если запись существует, обновляем ее
+                await db.execute(
+                    """
+                    UPDATE filter_amounts
+                    SET min_amount = ?, max_amount = ?
+                    WHERE filter_id = ?
+                    """,
+                    (min_amount, max_amount, filter_id)
+                )
+                log(f"INFO: Обновлен фильтр по цене для filter_id: {filter_id}", level="info")
+            else:
+                # Если записи нет, создаем новую
+                await db.execute(
+                    """
+                    INSERT INTO filter_amounts (filter_id, min_amount, max_amount)
+                    VALUES (?, ?, ?)
+                    """,
+                    (filter_id, min_amount, max_amount)
+                )
+                log(f"INFO: Создан фильтр по цене для filter_id: {filter_id}", level="info")
+
+            await db.commit()
+
+    except aiosqlite.Error as e:
+        log(f"DB ERROR: Ошибка базы данных при сохранении фильтра по цене: {e}", level="error")
+
+
+async def get_filter_amounts_for_filter(filter_id: int) -> dict | None:
+    try:
+        async with aiosqlite.connect("main.db") as db:
+            async with db.execute("SELECT min_amount, max_amount FROM filter_amounts WHERE filter_id = ?", (filter_id,)) as cursor:
+                row = await cursor.fetchone()
+                if row:
+                    return {
+                        'min_amount': row[0],
+                        'max_amount': row[1]
+                    }
+                return None
+    except aiosqlite.Error as e:
+        log(f"DB ERROR: Ошибка при получении цен для фильтра {filter_id}: {e}", level="error")
+        return None

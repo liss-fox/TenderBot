@@ -8,11 +8,12 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.filters import StateFilter
 from bot_instance import bot
 from logger import log
-from config import ADMIN_IDS
-from states import SupportStates
+from config import ADMIN_IDS, ITEMS_PER_PAGE
+from states import SupportStates, FilterPriceStates
 
 from keyboards import filter_options_keyboard, keyword_filter_menu, user_filters_keyboard, \
-    get_matches_keyboard, favorites_keyboard, get_region_filter_keyboard
+    favorites_keyboard, get_region_filter_keyboard, canceling_the_creation_keyboard, \
+    cancel_filter_price_keyboard, create_matches_keyboard
 from db import (
     get_user_filters,
     get_filter_by_id,
@@ -32,6 +33,8 @@ from db import (
     get_tender_additional_details,
     get_announcement_by_id,
     get_user_unique_keywords_set,
+    save_filter_amounts_to_db,
+    get_filter_amounts_for_filter
 
 )
 from db_subscriptions import (
@@ -42,6 +45,10 @@ from db_subscriptions import (
 from db_mitwork_parcer import (
     get_mitwork_lots_by_announcement_id,
     get_mitwork_announcement_by_id
+)
+from db_filter import (
+    get_shown_announcements_by_operation_id,
+    get_total_count_by_operation_id
 )
 from filter import find_and_show_initial_matches
 from regions_dict import REGION_CODES
@@ -57,9 +64,12 @@ class FilterStates(StatesGroup):
     keywords_removing = State()
 
 
-@user_router.message(F.text == "✨ Создать фильтр")
+@user_router.message(F.text == "/createfilter")
 async def start_create_filter(message: Message, state: FSMContext):
-    await message.answer("Введите название для нового фильтра:")
+    await message.answer(
+        "Введите название для нового фильтра:",
+        reply_markup=canceling_the_creation_keyboard()
+    )
     await state.set_state(FilterStates.filter_name_input)
 
 
@@ -76,6 +86,11 @@ async def get_filter_name(message: Message, state: FSMContext):
     )
     await state.set_state(FilterStates.filter_param_selection)
 
+@user_router.callback_query(F.data == "cancel_filter_creation")
+async def cancel_filter_creation(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.delete()
+    await callback.message.answer("Создание фильтра отменено.")
 
 @user_router.callback_query(F.data == "filter_keyword")
 async def handle_keyword_filter(callback: CallbackQuery, state: FSMContext):
@@ -103,11 +118,11 @@ async def handle_keyword_filter(callback: CallbackQuery, state: FSMContext):
         )
         await state.set_state(FilterStates.keywords_adding)
     else:
-        text = f"📝 Текущие ключевые слова:\n<b>{', '.join(existing_keywords)}</b>\n\nЧто вы хотите сделать?"
+        text = f"📝 *Текущие ключевые слова:*\n**{', '.join(existing_keywords)}**\n\nЧто вы хотите сделать?"
         await callback.message.edit_text(
             text,
-            parse_mode="HTML",
-            reply_markup=keyword_filter_menu()
+            parse_mode="Markdown",
+            reply_markup=keyword_filter_menu(filter_id)
         )
 
 @user_router.callback_query(F.data == "keyword_add")
@@ -122,155 +137,110 @@ async def ask_keywords_to_delete(callback: CallbackQuery, state: FSMContext):
     )
     await state.set_state(FilterStates.keywords_removing)
 
-@user_router.message(StateFilter(FilterStates.keywords_adding))
-async def update_keywords(message: Message, state: FSMContext, bot: bot):
-    user_telegram_id = message.from_user.id
-    internal_user_id = await get_internal_user_id_from_telegram_id_db(user_telegram_id)
-    raw_input = message.text.strip()
-    new_keywords_raw = [kw.strip() for kw in re.split(r"[,.]", raw_input) if kw.strip()]
 
-    log(f"DEBUG: update_keywords: Начало обработки для Telegram ID: {user_telegram_id}, Internal ID: {internal_user_id}", level="debug")
-    log(f"DEBUG: update_keywords: Полученные ключевые слова (сырые): {new_keywords_raw}", level="debug")
+async def get_user_keyword_limit(user_telegram_id: int, internal_user_id: int) -> tuple[int, str]:
+    is_admin = user_telegram_id in ADMIN_IDS
+    if is_admin:
+        return 9999, None
 
-    if not new_keywords_raw:
-        await message.answer("❗ Вы не ввели ни одного ключевого слова.")
-        log(f"INFO: update_keywords: Пользователь {user_telegram_id} не ввел ключевых слов.", level="info")
-        return
-
-    state_data = await state.get_data()
-    filter_id = state_data.get("filter_id")
-    
-    log(f"DEBUG: update_keywords: Filter ID из state: {filter_id}", level="debug")
-
-    if not filter_id:
-        await message.answer("⚠️ Ошибка: не удалось определить активный фильтр. Пожалуйста, попробуйте снова.")
-        await state.clear()
-        log(f"ERROR: update_keywords: Не удалось получить filter_id для пользователя {user_telegram_id}. State cleared.", level="error")
-        return
-    
-    is_current_user_admin = user_telegram_id in ADMIN_IDS
-
-    # --- 1. Проверка подписки и получение лимита ---
-    log(f"DEBUG: update_keywords: Получение активной подписки для Internal ID: {internal_user_id}", level="debug")
     active_sub = await get_active_user_subscription(internal_user_id)
-    word_limit = 0
+    if not active_sub:
+        return 0, "🚫 У вас нет активной подписки или она истекла. Для добавления ключевых слов необходимо приобрести подписку."
+    
+    subscription_type_id = active_sub.get('subscription_type_id')
+    if not subscription_type_id:
+        return 0, "⚠️ Ошибка: не удалось определить тип подписки."
+    
+    sub_type_details = await get_subscription_type_info(subscription_type_id)
+    if not sub_type_details:
+        return 0, "⚠️ Ошибка: не удалось получить детали подписки."
+    
+    return sub_type_details.get('word_limit', 0), None
 
-    if is_current_user_admin:
-        word_limit = 9999  # Устанавливаем максимальный лимит для админов
-        log(f"INFO: update_keywords: Пользователь {user_telegram_id} является админом, установлен лимит слов: {word_limit}", level="info")
-    else:
-        log(f"DEBUG: update_keywords: Получение активной подписки для Internal ID: {internal_user_id}", level="debug")
-        active_sub = await get_active_user_subscription(internal_user_id)
-        
-        if active_sub:
-            log(f"DEBUG: update_keywords: Активная подписка найдена: {active_sub.get('id')}, type_id: {active_sub.get('subscription_type_id')}", level="debug")
-            subscription_type_id = active_sub.get('subscription_type_id')
-            if subscription_type_id:
-                log(f"DEBUG: update_keywords: Получение инфо о типе подписки {subscription_type_id}", level="debug")
-                sub_type_details = await get_subscription_type_info(subscription_type_id)
-                if sub_type_details:
-                    word_limit = sub_type_details.get('word_limit', 0)
-                    log(f"DEBUG: update_keywords: Лимит слов для подписки: {word_limit}", level="debug")
-                else:
-                    log(f"WARNING: update_keywords: Не удалось получить детали для subscription_type_id: {subscription_type_id}", level="warning")
-            else:
-                log(f"WARNING: update_keywords: В активной подписке отсутствует subscription_type_id для пользователя {internal_user_id}", level="warning")
-        else:
-            log(f"INFO: update_keywords: Активная подписка не найдена для пользователя {internal_user_id}", level="info")
-            await message.answer(
-                "🚫 У вас нет активной подписки или она истекла. "
-                "Для добавления ключевых слов необходимо приобрести подписку."
-            )
-            await state.clear()
-            return
 
-    log(f"DEBUG: update_keywords: Получение существующих уникальных слов для Internal ID: {internal_user_id}", level="debug")
+async def process_new_keywords(user_telegram_id: int, new_keywords_raw: list[str], word_limit: int):
     existing_unique_keywords_set = await get_user_unique_keywords_set(user_telegram_id)
     current_unique_keywords_count = len(existing_unique_keywords_set)
     
-    log(f"DEBUG: update_keywords: Текущее количество уникальных слов: {current_unique_keywords_count}", level="debug")
-    log(f"DEBUG: update_keywords: Существующие уникальные слова (SET): {existing_unique_keywords_set}", level="debug")
-
-
     keywords_to_add_to_db = []
     failed_to_add_keywords = []
-    already_existing_in_user_filters = [] # Этот список больше для дебага, можно убрать потом
     
     prospective_new_unique_words_count = 0 
 
     for kw_raw in new_keywords_raw:
         kw_lower = kw_raw.lower()
-        log(f"DEBUG: update_keywords: Обработка слова '{kw_raw}' (lower: '{kw_lower}')", level="debug")
-
-        is_new_unique_for_user = kw_lower not in existing_unique_keywords_set
-        log(f"DEBUG: update_keywords: is_new_unique_for_user: {is_new_unique_for_user}", level="debug")
-
-        if is_new_unique_for_user:
+        if kw_lower not in existing_unique_keywords_set:
             if (current_unique_keywords_count + prospective_new_unique_words_count) < word_limit:
                 keywords_to_add_to_db.append(kw_raw)
                 prospective_new_unique_words_count += 1
-                existing_unique_keywords_set.add(kw_lower) # Важно: обновляем SET для последующих итераций
-                log(f"DEBUG: update_keywords: Слово '{kw_raw}' добавлено в keywords_to_add_to_db. Prospective count: {prospective_new_unique_words_count}", level="debug")
+                existing_unique_keywords_set.add(kw_lower)
             else:
                 failed_to_add_keywords.append(kw_raw)
-                log(f"INFO: update_keywords: Слово '{kw_raw}' не добавлено: превышен лимит. ({current_unique_keywords_count + prospective_new_unique_words_count}/{word_limit})", level="info")
         else:
             keywords_to_add_to_db.append(kw_raw)
-            already_existing_in_user_filters.append(kw_raw)
-            log(f"DEBUG: update_keywords: Слово '{kw_raw}' уже существует, добавлено в keywords_to_add_to_db (не расходует лимит).", level="debug")
-
-    log(f"DEBUG: update_keywords: Итоговые слова для добавления в БД: {keywords_to_add_to_db}", level="debug")
-    log(f"DEBUG: update_keywords: Слова, которые не удалось добавить (из-за лимита): {failed_to_add_keywords}", level="debug")
     
-    # --- 4. Выполняем массовую вставку в БД ---
-    log(f"DEBUG: update_keywords: Вызов add_keywords_to_filter_batch для filter_id: {filter_id} со словами: {keywords_to_add_to_db}", level="debug")
-    await add_keywords_to_filter_batch(filter_id, keywords_to_add_to_db) 
+    return keywords_to_add_to_db, failed_to_add_keywords
 
-    # --- 5. Формируем ответ пользователю ---
+
+@user_router.message(StateFilter(FilterStates.keywords_adding))
+async def update_keywords(message: Message, state: FSMContext):
+    user_telegram_id = message.from_user.id
+    internal_user_id = await get_internal_user_id_from_telegram_id_db(user_telegram_id)
+    
+    # Шаг 1: Приводим все новые слова к нижнему регистру
+    new_keywords_lower = {kw.strip().lower() for kw in re.split(r"[,.]", message.text.strip()) if kw.strip()}
+    
+    if not new_keywords_lower:
+        await message.answer("❗ Вы не ввели ни одного ключевого слова.")
+        return
+
+    state_data = await state.get_data()
+    filter_id = state_data.get("filter_id")
+    
+    if not filter_id:
+        await message.answer("⚠️ Ошибка: не удалось определить активный фильтр. Пожалуйста, попробуйте снова.")
+        await state.clear()
+        return
+
+    word_limit, limit_error = await get_user_keyword_limit(user_telegram_id, internal_user_id)
+    if limit_error:
+        await message.answer(limit_error)
+        await state.clear()
+        return
+    
+    # Шаг 2: Получаем существующие ключевые слова для этого фильтра
+    existing_keywords = await get_all_keyword_by_filter_id(filter_id)
+    existing_keywords_lower = {kw.lower() for kw in existing_keywords}
+    
+    # Шаг 3: Определяем, какие слова действительно новые
+    truly_new_keywords = list(new_keywords_lower - existing_keywords_lower)
+    
+    # Шаг 4: Проверяем, не превышен лимит с учётом новых слов
+    current_keywords_count = len(existing_keywords_lower)
+    if current_keywords_count + len(truly_new_keywords) > word_limit:
+        # Если лимит будет превышен, считаем, сколько слов можно добавить
+        available_slots = word_limit - current_keywords_count
+        keywords_to_add = truly_new_keywords[:available_slots]
+        failed_to_add = truly_new_keywords[available_slots:]
+    else:
+        keywords_to_add = truly_new_keywords
+        failed_to_add = []
+
+    # Шаг 5: Добавляем только действительно новые слова
+    await add_keywords_to_filter_batch(filter_id, keywords_to_add)
+
+    # Шаг 6: Формируем и отправляем сообщение
     response_messages = []
-
-    # Получаем финальное количество уникальных слов ПОСЛЕ всех операций
-    final_unique_keyword_count = len(await get_user_unique_keywords_set(user_telegram_id))
-    log(f"DEBUG: update_keywords: Финальное количество уникальных слов: {final_unique_keyword_count}", level="debug")
-
-    if keywords_to_add_to_db:
-        log(f"DEBUG: update_keywords: Получение всех слов для filter_id: {filter_id} для отображения.", level="debug")
-        combined_keywords_in_filter = await get_all_keyword_by_filter_id(filter_id)
-        response_messages.append(
-            f"✅ Ключевые слова добавлены: <b>{', '.join(combined_keywords_in_filter)}</b>"
-        )
-        response_messages.append(f"Текущее количество уникальных слов в ваших фильтрах: {final_unique_keyword_count}/{word_limit}")
-
-    if failed_to_add_keywords:
-        response_messages.append(
-            f"❗ Не удалось добавить следующие слова из-за превышения лимита "
-            f"({final_unique_keyword_count}/{word_limit}): <b>{', '.join(failed_to_add_keywords)}</b>. "
-            f"Ваша подписка позволяет использовать до {word_limit} уникальных слов."
-        )
-
-    if not keywords_to_add_to_db and not failed_to_add_keywords and new_keywords_raw:
+    if keywords_to_add:
+        response_messages.append(f"✅ Ключевые слова добавлены: **{', '.join(keywords_to_add)}**")
+    if failed_to_add:
+        response_messages.append(f"❗ Не удалось добавить следующие слова из-за превышения лимита: **{', '.join(failed_to_add)}**. Ваша подписка позволяет использовать до {word_limit} уникальных слов.")
+    if not keywords_to_add and not failed_to_add and new_keywords_lower:
         response_messages.append("ℹ️ Все введенные вами слова уже присутствуют в ваших фильтрах.")
-    elif not keywords_to_add_to_db and failed_to_add_keywords:
-        pass 
-    elif not response_messages:
-        response_messages.append("ℹ️ Операция завершена, но нет явного результата. Проверьте введенные слова и лимиты.")
+    
+    status_message = "\n\n".join(response_messages) if response_messages else "ℹ️ Операция завершена."
+    await send_filter_update_message(message, state, filter_id, status_message)
 
-    await message.answer(
-        "\n\n".join(response_messages),
-        parse_mode="HTML"
-    )
-
-    region_codes = await get_regions_for_filter(filter_id)
-    region_names = [REGION_CODES.get(code, code) for code in region_codes]
-
-    await message.answer(
-        f"🔑 Ключевые слова: <b>{', '.join(await get_all_keyword_by_filter_id(filter_id))}</b>\n"
-        f"🌍 Регионы: <b>{', '.join(region_names) if region_names else '—'}</b>",
-        parse_mode="HTML",
-        reply_markup=filter_options_keyboard()
-    )
-
-    log(f"DEBUG: update_keywords: Обработка завершена для Telegram ID: {user_telegram_id}", level="debug")
 
 
 @user_router.message(StateFilter(FilterStates.keywords_removing))
@@ -307,6 +277,7 @@ async def remove_keywords_handler(message: Message, state: FSMContext):
     
     for kw_to_remove in keywords_to_remove_raw:
         if kw_to_remove in current_keywords_set:
+            log(f"DEBUG: Параметры на удалиние : {filter_id}, {kw_to_remove}", level="debug")
             await remove_keyword_from_filter(filter_id, kw_to_remove) # Вызываем асинхронную функцию
             removed_count += 1
         else:
@@ -317,7 +288,7 @@ async def remove_keywords_handler(message: Message, state: FSMContext):
         remaining_keywords = await get_all_keyword_by_filter_id(filter_id)
         if remaining_keywords:
             response_messages.append(
-                f"✅ Слова успешно удалены. Текущие ключевые слова в этом фильтре: <b>{', '.join(remaining_keywords)}</b>"
+                f"✅ Слова успешно удалены. Текущие ключевые слова в этом фильтре: **{', '.join(remaining_keywords)}**"
             )
         else:
             response_messages.append("✅ Все ключевые слова из фильтра успешно удалены.")
@@ -326,24 +297,31 @@ async def remove_keywords_handler(message: Message, state: FSMContext):
         
     if not_found_keywords:
         response_messages.append(
-            f"❗ Следующие слова не были найдены в вашем фильтре: <b>{', '.join(not_found_keywords)}</b>"
+            f"❗ Следующие слова не были найдены в вашем фильтре: **{', '.join(not_found_keywords)}**"
         )
 
     await message.answer(
         "\n\n".join(response_messages),
-        parse_mode="HTML"
+        parse_mode="Markdown"
     )
     
     await state.clear() # Обязательно сбрасываем состояние
     log(f"DEBUG: remove_keywords_handler: Обработка завершена для Telegram ID: {user_telegram_id}", level="debug")
 
-
 @user_router.callback_query(F.data.startswith("back_to_filters"))
-async def back_to_filter_menu(callback: CallbackQuery):
-    await callback.message.edit_text(
-        "🔧 Вы вернулись в меню фильтра.",
-        reply_markup=filter_options_keyboard()
-    )
+async def back_to_filter_menu(callback: CallbackQuery, state: FSMContext):
+    try:
+        filter_id = int(callback.data.split(":")[1])
+    except (ValueError, IndexError):
+        await callback.answer("⚠️ Ошибка данных кнопки.", show_alert=True)
+        return
+        
+    status_message = "🔧 Вы вернулись в меню фильтра."
+    
+    # Возвращаем пользователя в главное меню с полным отчётом
+    await send_filter_update_message(callback, state, filter_id, status_message)
+    await callback.answer()
+
 
 @user_router.callback_query(F.data == "keyword_clear_confirm")
 async def confirm_clear_keywords(callback: CallbackQuery):
@@ -367,8 +345,11 @@ async def clear_keywords(callback: CallbackQuery, state: FSMContext):
 
     clear_keywords_by_filter_id(filter_id)
 
-    await callback.message.edit_text("🧹 Все ключевые слова успешно удалены.")
-    await callback.message.answer("🔧 Вернулись в меню фильтров:", reply_markup=filter_options_keyboard())
+    await callback.message.edit_text(
+        f"🧹Все ключевые слова успешно удалены.\n✏️ Вы редактируете фильтр: **{filter['name']}**",
+        parse_mode="Markdown",
+        reply_markup=filter_options_keyboard()
+    )
     await state.set_state(FilterStates.filter_param_selection)
 
 
@@ -388,7 +369,7 @@ async def finalize_filter(callback: CallbackQuery, state: FSMContext):
         await callback.message.answer("❗ Вы не указали ни одного ключевого слова.")
         return
 
-    await callback.message.answer("🔄 Поиск тендеров по вашему фильтру...")
+    await callback.message.edit_text("🔄 Поиск тендеров по вашему фильтру...")
     await find_and_show_initial_matches(bot, callback.from_user.id, filter_id)
 
     await state.clear()
@@ -398,7 +379,7 @@ async def finalize_filter(callback: CallbackQuery, state: FSMContext):
 ###############################################################
 
 
-@user_router.message(F.text == "📂 Мои фильтры")
+@user_router.message(F.text == "/myfilters")
 async def show_user_filters(message: Message):
     user_id = message.from_user.id
     filters = get_user_filters(user_id)
@@ -408,70 +389,27 @@ async def show_user_filters(message: Message):
         return
 
     await message.answer(
-        "Выберите фильтр для просмотра:",
+        "📂 Выберите фильтр:",
         reply_markup=user_filters_keyboard(filters)
     )
-
-@user_router.callback_query(F.data.startswith("select_filter:"))
-async def select_filter_callback(callback: CallbackQuery, state: FSMContext):
-    filter_id = int(callback.data.split(":")[1])
-    filter = await get_filter_by_id(filter_id)
-
-    if not filter:
-        await callback.message.answer("⚠️ Ошибка: фильтр не найден.")
-        return
-
-    # Сохраняем filter_id и имя в FSM, но не переводим пока в меню редактирования
-    await state.update_data(filter_id=filter_id, filter_name=filter["name"])
-
-    keywords = await get_all_keyword_by_filter_id(filter_id)
-    regions = await get_regions_for_filter(filter_id)
-    region_names = [REGION_CODES.get(code, code) for code in regions]
-
-    # Парсим данные фильтра
-    data = json.loads(filter.get("filter_data", "{}"))
-    categories = data.get("categories", [])
-
-    filter_info = (
-        f"<b>📂 Фильтр:</b> {filter['name']}\n\n"
-        f"<b>🔑 Ключевые слова:</b> {', '.join(keywords) if keywords else '—'}\n"
-        f"<b>📍 Регионы:</b> {', '.join(region_names) if region_names else '—'}\n"
-        f"<b>📦 Категории:</b> {', '.join(categories) if categories else '—'}"
-    )
-
-    await callback.message.answer(
-        filter_info,
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [
-                InlineKeyboardButton(text="✏️ Редактировать", callback_data=f"edit_filter:{filter_id}"),
-                InlineKeyboardButton(text="❌ Удалить", callback_data=f"delete_filter:{filter_id}")
-            ],
-            [
-                InlineKeyboardButton(text="📄 Совпадения", callback_data=f"filter_matches:{filter_id}"),
-                InlineKeyboardButton(text="🔙 Назад", callback_data="back_to_filter_list")
-            ]
-        ])
-    )
-
 
 @user_router.callback_query(F.data.startswith("edit_filter:"))
 async def edit_filter(callback: CallbackQuery, state: FSMContext):
     filter_id = int(callback.data.split(":")[1])
-    filter = await get_filter_by_id(filter_id)
+    filter_entry = await get_filter_by_id(filter_id)
 
-    if not filter:
+    if not filter_entry:
         await callback.message.answer("⚠️ Ошибка: фильтр не найден.")
         return
 
-    await state.update_data(filter_id=filter_id, filter_name=filter["name"])
-    await state.set_state(FilterStates.filter_param_selection)
+    # Сохраняем filter_id и имя в FSM
+    await state.update_data(filter_id=filter_id, filter_name=filter_entry["name"])
+    
+    # Формируем сообщение о статусе
+    status_message = f"✏️ Вы редактируете фильтр: **{filter_entry['name']}**"
 
-    await callback.message.answer(
-        f"✏️ Вы редактируете фильтр: <b>{filter['name']}</b>",
-        parse_mode="HTML",
-        reply_markup=filter_options_keyboard()
-    )
+    # Используем нашу унифицированную функцию для отправки полного отчёта
+    await send_filter_update_message(callback, state, filter_id, status_message)
 
 @user_router.callback_query(F.data.startswith("delete_filter:"))
 async def delete_filter(callback: CallbackQuery, state: FSMContext):
@@ -487,6 +425,12 @@ async def delete_filter(callback: CallbackQuery, state: FSMContext):
 async def back_to_filter_list(callback: CallbackQuery, state: FSMContext):
     await state.clear()
 
+    if callback.message:
+        try:
+            await callback.message.delete()
+        except Exception as e:
+            log(f"WARNING: Не удалось удалить сообщение {callback.message.message_id} в чате {callback.message.chat.id}: {e}", level="warning")
+
     user_id = callback.from_user.id
     filters = get_user_filters(user_id)
 
@@ -499,39 +443,62 @@ async def back_to_filter_list(callback: CallbackQuery, state: FSMContext):
         reply_markup=user_filters_keyboard(filters)
     )
 
+@user_router.callback_query(F.data == "cancel_filter_editing")
+async def cancel_filter_editing(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    
+    if callback.message:
+        try:
+            await callback.message.delete()
+        except Exception as e:
+            log(f"WARNING: Не удалось удалить сообщение: {e}", level="warning")
+
+    # Возвращаем пользователя к списку фильтров
+    user_id = callback.from_user.id
+    filters = get_user_filters(user_id)
+    if not filters:
+        await callback.message.answer("У вас пока нет фильтров.")
+        return
+
+    await callback.message.answer(
+        "📂 Выберите фильтр:",
+        reply_markup=user_filters_keyboard(filters)
+    )
+
 @user_router.callback_query(F.data.startswith("filter_matches_page:"))
-async def paginate_filter_matches(callback: CallbackQuery):
+async def paginate_matches(callback: CallbackQuery):
     try:
-        _, filter_id_str, page_str = callback.data.split(":")
-        filter_id = int(filter_id_str)
+        _, operation_id_str, page_str = callback.data.split(":")
+        operation_id = int(operation_id_str)
         page = int(page_str)
         user_id = callback.from_user.id
+        
+        items = await get_shown_announcements_by_operation_id(operation_id, page=page, items_per_page=ITEMS_PER_PAGE)
+        total_count = await get_total_count_by_operation_id(operation_id)
 
-        keyboard = await get_matches_keyboard(user_id=user_id, filter_id=filter_id, page=page)
+        if not items:
+            await callback.answer("Страница не найдена или истекла.", show_alert=True)
+            return
 
-        await callback.message.edit_reply_markup(reply_markup=keyboard)
-        await callback.answer()  # Убираем часики
+        keyboard = await create_matches_keyboard(
+            items=items,
+            operation_id=operation_id,
+            total_count=total_count,
+            page=page
+        )
+        
+        await callback.message.edit_text("Выберите объявление для просмотра:", reply_markup=keyboard)
+        await callback.answer()
     except Exception as e:
         await callback.answer("⚠️ Ошибка при перелистывании.", show_alert=True)
         print(f"[Pagination error] {e}")
 
 
-@user_router.callback_query(lambda c: c.data.startswith("filter_matches:") and not c.data.startswith("filter_matches_page:"))
-async def show_filter_matches(callback: CallbackQuery):
-    filter_id = int(callback.data.split(":")[1])
-    user_id = callback.from_user.id
-
-    keyboard = await get_matches_keyboard(user_id, filter_id, page=1)
-    await callback.message.answer(
-        text="Совпадения с фильтром:",
-        reply_markup=keyboard
-    )
-
-
 @user_router.callback_query(F.data.startswith("show_match:"))
 async def show_match_details(callback: CallbackQuery):
     try:
-        _, announcement_id_str, filter_id_str, page_str, source = callback.data.split(":")
+        # ИСПРАВЛЕНО: добавляем operation_id в список переменных
+        _, announcement_id_str, filter_id_str, page_str, source, operation_id_str = callback.data.split(":")
         
         announcement_id = announcement_id_str
         match_id = int(announcement_id_str)
@@ -539,6 +506,7 @@ async def show_match_details(callback: CallbackQuery):
         filter_id = int(filter_id_str)
         page = int(page_str)
         user_id = callback.from_user.id
+        operation_id = int(operation_id_str) # Сохраняем operation_id
 
         filter_data = await get_filter_by_id(filter_id)
         if not filter_data:
@@ -562,13 +530,13 @@ async def show_match_details(callback: CallbackQuery):
             signs = additional_details.get("signs", "нет данных") if additional_details else "нет данных"
             
             text = (
-                f"📢 <b>Объявление (Госзакупки)</b>\n\n"
-                f"📌 <b>Название:</b>\n{goszakup_announcement.get('name_ru', '—')}\n\n"
-                f"📅 <b>Подача заявок:</b>\nс <code>{goszakup_announcement.get('start_date', '—')}</code> до <code>{goszakup_announcement.get('end_date', '—')}</code>\n"
-                f"💰 <b>Сумма:</b> <code>{goszakup_announcement.get('total_sum', '—')} ₸</code>\n"
-                f"🌍 <b>Регион:</b> {region_name}\n"
-                f"🆔 <b>ID:</b> <code>{goszakup_announcement.get('number_anno', '—')}</code>\n"
-                f"🏷 <b>Признаки:</b> {signs}"
+                f"📢 **Объявление (Госзакупки)**\n\n"
+                f"📌 **Название:**\n{goszakup_announcement.get('name_ru', '—')}\n\n"
+                f"📅 **Подача заявок:**\nс `{goszakup_announcement.get('start_date', '—')}` до `{goszakup_announcement.get('end_date', '—')}`\n"
+                f"💰 **Сумма:** `{goszakup_announcement.get('total_sum', '—')} ₸`\n"
+                f"🌍 **Регион:** {region_name}\n"
+                f"🆔 **ID:** `{goszakup_announcement.get('number_anno', '—')}`\n"
+                f"🏷 **Признаки:** {signs}"
             )
 
         elif source == "mitwork":
@@ -577,32 +545,31 @@ async def show_match_details(callback: CallbackQuery):
                 await callback.answer("Объявление Mitwork не найдено.", show_alert=True)
                 return
             
-            # Получаем все лоты, связанные с этим объявлением Mitwork, чтобы их вывести
             mitwork_lots = await get_mitwork_lots_by_announcement_id(announcement_id)
             
             link = f"https://eep.mitwork.kz/ru/publics/buy/{announcement_id}" 
             
             lots_text = ""
             if mitwork_lots:
-                lots_text = "\n\n<b>📦 Лоты:</b>"
+                lots_text = "\n\n**📦 Лоты:**"
                 for i, lot in enumerate(mitwork_lots):
                     lots_text += (
                         f"\n  — {lot.get('name_ru', '—')} "
-                        f"(<code>{lot.get('lot_sum', '—')} ₸</code>)"
+                        f"(`{lot.get('lot_sum', '—')} ₸`)"
                     )
-                    if i >= 2: # Например, показываем до 3 лотов
+                    if i >= 2:
                         lots_text += f"\n  ...и другие {len(mitwork_lots) - (i + 1)} лотов. Смотрите на сайте."
                         break
             else:
-                lots_text = "\n\n<i>(Лоты отсутствуют или не найдены)</i>"
+                lots_text = "\n\n_Лоты отсутствуют или не найдены._"
 
 
             text = (
-                f"✨ <b>Объявление (Mitwork)</b>\n"
-                f"🔍 Совпадение с фильтром: <b>{filter_data['name']}</b>\n\n"
-                f"<b>📌 Название:</b>\n{mitwork_announcement.get('name_ru', '—')}\n"
-                f"📅 <b>Подача заявок:</b>\nс <code>{mitwork_announcement.get('start_date', '—')}</code> до <code>{mitwork_announcement.get('end_date', '—')}</code>\n"
-                f"🆔 <b>ID объявления:</b> <code>{mitwork_announcement.get('announcement_id', '—')}</code>"
+                f"✨ **Объявление (Mitwork)**\n"
+                f"🔍 Совпадение с фильтром: **{filter_data['name']}**\n\n"
+                f"**Название:**\n{mitwork_announcement.get('name_ru', '—')}\n"
+                f"📅 **Подача заявок:**\nс `{mitwork_announcement.get('start_date', '—')}` до `{mitwork_announcement.get('end_date', '—')}`\n"
+                f"🆔 **ID объявления:** `{mitwork_announcement.get('announcement_id', '—')}`"
                 f"{lots_text}"
             )
         else:
@@ -610,21 +577,21 @@ async def show_match_details(callback: CallbackQuery):
             return
 
 
-        # Кнопки
         buttons = [
             [  
                 InlineKeyboardButton(text="🔗 Перейти на сайт", url=link),
                 InlineKeyboardButton(text="⭐ В избранное", callback_data=f"add_favorite:{match_type}:{match_id}")
             ],
-            [  
+            [
                 InlineKeyboardButton(
+                    # ИСПРАВЛЕНО: используем operation_id вместо filter_id
                     text="🔙 Назад",
-                    callback_data=f"filter_matches_page:{filter_id}:{page}"
+                    callback_data=f"filter_matches_page:{operation_id}:{page}"
                 )
             ]
         ]
 
-        await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode='HTML')
+        await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode="Markdown")
     except Exception as e:
         await callback.answer("Ошибка при показе совпадения.", show_alert=True)
         print(f"Ошибка в show_match_details: {e}")
@@ -632,7 +599,7 @@ async def show_match_details(callback: CallbackQuery):
 
 ###############################################################
 
-@user_router.message(F.text == "📜 Избранные объявления")
+@user_router.message(F.text == "/favorites")
 async def show_user_favorites(message: Message):
     user_id = message.from_user.id
     favorites = await get_user_favorites(user_id)  
@@ -690,26 +657,11 @@ async def show_favorite_detail(callback: CallbackQuery):
         user_id = callback.from_user.id
         page = int(page_str)
 
-        if match_type == "lot":
-            lot = await get_lot_by_id(match_id)
-            if not lot:
-                await callback.answer("Лот не найден.", show_alert=True)
-                return
+        text = ""
+        link = ""
+        buttons = None
 
-            trd_buy_number_anno = lot.get("trd_buy_number_anno", "").split("-")[0]
-            link = f"https://goszakup.gov.kz/ru/announce/index/{trd_buy_number_anno}"
-
-            text = (
-                f"📦 <b>Лот из избранного</b>\n\n"
-                f"<b>📄 Название:</b> {lot.get('name_ru')}\n"
-                f"<b>📝 Описание:</b> {lot.get('description_ru')}\n"
-                f"<b>👤 Заказчик:</b> {lot.get('customer_name_ru')}\n"
-                f"<b>📦 Кол-во:</b> {lot.get('count')}\n"
-                f"<b>💰 Сумма:</b> {lot.get('amount')} тг\n"
-                f"<b>🆔 ID:</b> {lot.get('trd_buy_number_anno')}"
-            )
-
-        elif match_type == "announcement":
+        if match_type == "announcement":
             announcement = await get_announcement_by_id(match_id)
             if not announcement:
                 await callback.answer("Объявление не найдено в избранном.", show_alert=True)
@@ -722,13 +674,13 @@ async def show_favorite_detail(callback: CallbackQuery):
             signs = additional_details.get("signs", "нет данных") if additional_details else "нет данных"
             
             text = (
-                f"📢 <b>Объявление из избранного</b>\n\n"
-                f"📌 <b>Название:</b>\n{announcement.get('name_ru', '—')}\n\n"
-                f"📅 <b>Подача заявок:</b>\nс <code>{announcement.get('start_date', '—')}</code> до <code>{announcement.get('end_date', '—')}</code>\n"
-                f"💰 <b>Сумма:</b> <code>{announcement.get('total_sum', '—')} ₸</code>\n"
-                f"🌍 <b>Регион:</b> {region_name}\n"
-                f"🆔 <b>ID:</b> <code>{announcement.get('number_anno', '—')}</code>\n"
-                f"🏷 <b>Признаки:</b> {signs}"
+                f"📢 **Объявление из избранного**\n\n"
+                f"📌 **Название:**\n{announcement.get('name_ru', '—')}\n\n"
+                f"📅 **Подача заявок:**\nс `{announcement.get('start_date', '—')}` до `{announcement.get('end_date', '—')}`\n"
+                f"💰 **Сумма:** `{announcement.get('total_sum', '—')} ₸`\n"
+                f"🌍 **Регион:** {region_name}\n"
+                f"🆔 **ID:** `{announcement.get('number_anno', '—')}`\n"
+                f"🏷 **Признаки:** {signs}"
             )
             buttons = InlineKeyboardMarkup(inline_keyboard=[
                 [
@@ -746,7 +698,7 @@ async def show_favorite_detail(callback: CallbackQuery):
             await callback.answer("Неверный тип элемента.", show_alert=True)
             return
 
-        await callback.message.edit_text(text, reply_markup=buttons, parse_mode='HTML')
+        await callback.message.edit_text(text, reply_markup=buttons, parse_mode="Markdown")
         log(f"Пользователь {user_id} просмотрел избранное: {match_type} ID {match_id}")
 
     except Exception as e:
@@ -835,3 +787,181 @@ async def region_page_callback(callback: CallbackQuery):
     await callback.message.edit_reply_markup(reply_markup=keyboard)
     await callback.answer()
 
+
+#############################################
+
+
+@user_router.callback_query(F.data == "filter_amount")
+async def start_amount_filter(callback: CallbackQuery, state: FSMContext):
+    await callback.message.edit_text(
+        "Введите минимальную сумму (только число):",
+        reply_markup=cancel_filter_price_keyboard()
+    )
+    await state.set_state(FilterPriceStates.awaiting_min_price)
+    await callback.answer()
+
+@user_router.message(FilterPriceStates.awaiting_min_price)
+async def process_min_amount(message: Message, state: FSMContext):
+    try:
+        min_amount = float(message.text)
+        if min_amount < 0:
+            raise ValueError
+        
+        await state.update_data(min_amount=min_amount)
+        await message.answer(
+            "Отлично. Теперь введите максимальную сумму (или 0, если не хотите указывать):",
+            reply_markup=cancel_filter_price_keyboard()
+        )
+        await state.set_state(FilterPriceStates.awaiting_max_price)
+    except (ValueError, TypeError):
+        await message.answer(
+            "Некорректный ввод. Пожалуйста, введите корректное число для минимальной суммы:",
+            reply_markup=cancel_filter_price_keyboard()
+        )
+
+@user_router.message(FilterPriceStates.awaiting_max_price)
+async def process_max_amount(message: Message, state: FSMContext):
+    state_data = await state.get_data()
+    min_amount = state_data.get("min_amount")
+    
+    # 1. Защита от отсутствия min_amount в состоянии
+    if min_amount is None:
+        await message.answer("Произошла ошибка. Пожалуйста, начните сначала.")
+        await state.clear()
+        return
+
+    try:
+        max_amount_input = message.text.strip()
+        if max_amount_input.lower() in ('0', 'нет'):
+            max_amount = None
+        else:
+            max_amount = float(max_amount_input)
+            if max_amount < 0:
+                raise ValueError
+        
+        # 2. Проверка, что максимальная цена не меньше минимальной
+        if max_amount is not None and max_amount < min_amount:
+            await message.answer(
+                "Максимальная сумма не может быть меньше минимальной. Пожалуйста, попробуйте снова:",
+                reply_markup=cancel_filter_price_keyboard()
+            )
+            return
+
+        # 3. Здесь будет логика сохранения в базу данных
+        filter_id = state_data.get("filter_id")
+        await save_filter_amounts_to_db(filter_id, min_amount, max_amount)
+
+        if max_amount is None:
+            confirmation_text = f"✅ Фильтр по цене установлен: от **{min_amount} тг**."
+        else:
+            confirmation_text = f"✅ Фильтр по цене установлен: от **{min_amount} тг** до **{max_amount} тг**."
+
+        # 4. Вызываем нашу унифицированную функцию для возврата в меню
+        await send_filter_update_message(message, state, filter_id, confirmation_text)
+
+    except (ValueError, TypeError):
+        await message.answer(
+            "Некорректный ввод. Пожалуйста, введите корректное число для максимальной суммы:",
+            reply_markup=cancel_filter_price_keyboard()
+        )
+
+
+####################################################
+
+@user_router.callback_query(F.data.startswith("select_filter:"))
+async def select_filter_callback(callback: CallbackQuery, state: FSMContext):
+
+    await callback.answer() # Моментальный ответ, чтобы убрать "загрузку"
+    
+    if callback.message:
+        try:
+            await callback.message.delete()
+        except Exception as e:
+            log(f"WARNING: Не удалось удалить сообщение {callback.message.message_id} в чате {callback.message.chat.id}: {e}", level="warning")
+        
+    filter_id = int(callback.data.split(":")[1])
+    filter_entry = await get_filter_by_id(filter_id)
+
+    if not filter_entry:
+        await callback.message.answer("⚠️ Ошибка: фильтр не найден.")
+        return
+
+    await state.update_data(filter_id=filter_id, filter_name=filter_entry["name"])
+
+    # Получаем текст из новой функции
+    filter_info = await get_filter_info_text(filter_id)
+    
+    final_text = f"**📂 Фильтр:** {filter_entry['name']}\n\n{filter_info}"
+
+    await callback.message.answer(
+        final_text,
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✏️ Редактировать", callback_data=f"edit_filter:{filter_id}"),
+                InlineKeyboardButton(text="❌ Удалить", callback_data=f"delete_filter:{filter_id}")
+            ],
+            [
+                InlineKeyboardButton(text="🔙 Назад", callback_data="back_to_filter_list")
+            ]
+        ])
+    )
+
+async def send_filter_update_message(update: Message | CallbackQuery, state: FSMContext, filter_id: int, status_message: str = None):
+    
+    filter_name = (await state.get_data()).get("filter_name", "Фильтр")
+    filter_info_text = await get_filter_info_text(filter_id)
+
+    final_text = f"**📂 Фильтр:** {filter_name}\n\n{filter_info_text}"
+    
+    if status_message:
+        final_text = f"{status_message}\n\n{final_text}"
+
+    keyboard = filter_options_keyboard()
+    
+    if isinstance(update, CallbackQuery):
+        if update.message:
+            try:
+                await update.message.edit_text(final_text, parse_mode="Markdown", reply_markup=keyboard)
+            except Exception as e:
+                log(f"WARNING: Не удалось отредактировать сообщение (вероятно, удалено): {e}", level="warning")
+                await update.message.answer(final_text, parse_mode="Markdown", reply_markup=keyboard)
+    else:
+        await update.answer(final_text, parse_mode="Markdown", reply_markup=keyboard)
+    
+    await state.set_state(FilterStates.filter_param_selection)
+    await state.update_data(filter_id=filter_id)
+
+
+async def get_filter_info_text(filter_id: int) -> str:
+    """
+    Формирует и возвращает текст с полной информацией о фильтре в формате Markdown.
+    """
+    all_keywords = await get_all_keyword_by_filter_id(filter_id)
+    region_codes = await get_regions_for_filter(filter_id)
+    filter_amounts = await get_filter_amounts_for_filter(filter_id)
+    
+    region_names = [REGION_CODES.get(code, code) for code in region_codes]
+    
+    amount_text = "—"
+    if filter_amounts:
+        min_amount = filter_amounts.get('min_amount')
+        max_amount = filter_amounts.get('max_amount')
+        
+        if min_amount is not None and max_amount is not None:
+            amount_text = f"от {int(min_amount)} до {int(max_amount)} тг"
+        elif min_amount is not None:
+            amount_text = f"от {int(min_amount)} тг"
+        elif max_amount is not None:
+            amount_text = f"до {int(max_amount)} тг"
+            
+    keywords_text = ', '.join(all_keywords) if all_keywords else '—'
+    regions_text = ', '.join(region_names) if region_names else '—'
+    
+    filter_status_text = (
+        f"🔑 *Ключевые слова:* **{keywords_text}**\n"
+        f"🌍 *Регионы:* **{regions_text}**\n"
+        f"💰 *Цена:* **{amount_text}**"
+    )
+
+    return filter_status_text

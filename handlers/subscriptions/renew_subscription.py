@@ -24,6 +24,7 @@ from db_payment_cards import (
 )
 from db import get_full_user_info_by_telegram_id, get_internal_user_id_from_telegram_id_db
 from notifications import notify_admin_about_payment_proof
+from handlers.subscriptions.subscription_menu import handle_subscription_menu
 from logger import log
 
 from states import UserSubscription
@@ -51,7 +52,7 @@ async def renew_subscription_handler(callback: CallbackQuery, state: FSMContext)
 
     if current_subscription.get('subscription_type_id') == 1:
         log(f"INFO: Пользователь {user_telegram_id} попытался продлить пробную подписку.", level="info")
-        await callback.message.answer(
+        await callback.message.edit_text(
             "Пробная подписка не подлежит продлению. "
             "Пожалуйста, выберите другой план, чтобы продолжить использование."
         )
@@ -75,7 +76,7 @@ async def renew_subscription_handler(callback: CallbackQuery, state: FSMContext)
         "Выберите срок, на который хотите продлить подписку:"
     )
 
-    await callback.message.answer(text, reply_markup=keyboard)
+    await callback.message.edit_text(text, reply_markup=keyboard)
     await state.set_state(UserSubscription.choosing_renewal_price)
 
 
@@ -135,7 +136,7 @@ async def select_renewal_price_handler(callback: CallbackQuery, state: FSMContex
 
     keyboard = get_renewal_confirmation_keyboard()
 
-    await callback.message.answer(text, reply_markup=keyboard)
+    await callback.message.edit_text(text, reply_markup=keyboard)
     await state.set_state(UserSubscription.confirming_renewal_purchase)
 
 
@@ -196,6 +197,12 @@ async def proceed_to_renewal_payment_handler(callback: CallbackQuery, state: FSM
 @renew_subscription_router.callback_query(UserSubscription.choosing_renewal_price, F.data == "cancel_renewal")
 @renew_subscription_router.callback_query(UserSubscription.waiting_for_renewal_payment_proof, F.data == "cancel_renewal")
 async def cancel_renewal_handler(callback: CallbackQuery, state: FSMContext):
+    if callback.message:
+        try:
+            await callback.message.delete()
+        except Exception as e:
+            log(f"WARNING: Не удалось удалить сообщение {callback.message.message_id} в чате {callback.message.chat.id}: {e}", level="warning")
+    
     user_telegram_id = callback.from_user.id
     internal_user_id = await get_internal_user_id_from_telegram_id_db(user_telegram_id)
     if not internal_user_id:
@@ -215,8 +222,9 @@ async def cancel_renewal_handler(callback: CallbackQuery, state: FSMContext):
         log(f"Отложенная операция '{operation_type}' для пользователя {user_telegram_id} не найдена.", level="debug")
 
     await state.clear()
-    await callback.message.answer("❌ Продление подписки отменено.")
     await callback.answer()
+    await handle_subscription_menu(callback, state)
+    
 
 
 

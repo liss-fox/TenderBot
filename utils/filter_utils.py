@@ -3,9 +3,7 @@ from typing import Set, List, Dict, Any, Optional, Tuple
 from logger import log
 from db import get_internal_user_id_from_telegram_id_db
 from db import (
-    get_all_raw_filter_keywords_with_user_ids,
-    get_filter_by_id,
-    get_user_id_by_filter_id
+    get_all_raw_filter_keywords_with_user_ids
 )
 from notifications import send_keyword_limit_exceeded_notification
 from db_subscriptions import get_all_active_subscriptions_with_limits
@@ -30,7 +28,7 @@ async def get_active_filtered_keywords_map(bot) -> Dict[str, List[int]]:
     # log(f"DEBUG: Данные по активным подпискам: {active_subs_data}", level="debug") # Отключено для избежания больших логов
     
     # 3. Собираем итоговую карту актуальных ключевых слов с учетом лимитов
-    active_and_limited_keyword_map, users_to_notify = await build_active_and_limited_keywords_map(
+    active_and_limited_keyword_map, users_to_notify, user_keywords_by_filter = await build_active_and_limited_keywords_map(
         raw_keywords_data, 
         active_subs_data
     )
@@ -43,7 +41,10 @@ async def get_active_filtered_keywords_map(bot) -> Dict[str, List[int]]:
         log(f"Отправка уведомлений {len(users_to_notify)} пользователям о превышении лимита ключевых слов.", level="info")
         for telegram_id, user_data in users_to_notify.items():
             user_word_limit = user_data['word_limit']
-            await send_keyword_limit_exceeded_notification(bot, telegram_id, user_word_limit, active_and_limited_keyword_map)
+            # Получаем отфильтрованные слова только для этого пользователя
+            limited_user_keywords_map = user_keywords_by_filter.get(telegram_id, {})
+            # Передаём правильные данные в функцию уведомления
+            await send_keyword_limit_exceeded_notification(bot, telegram_id, user_word_limit, limited_user_keywords_map)
     else:
         log("Нет пользователей для уведомления о превышении лимита ключевых слов.", level="info")
     
@@ -53,8 +54,8 @@ async def get_active_filtered_keywords_map(bot) -> Dict[str, List[int]]:
 
 async def build_active_and_limited_keywords_map(
     raw_keywords_data: List[Dict[str, Any]], 
-    active_subs_data: List[Dict[str, Any]]
-) -> Tuple[Dict[str, List[int]], Dict[int, Dict[str, Any]]]: # Возвращает два значения
+    active_subs_data: List[Dict[str, Any]],
+) -> Tuple[Dict[str, List[int]], Dict[int, Dict[str, Any]], Dict[int, Dict[str, List[int]]]]: # Возвращает два значения
     
     active_keyword_map: Dict[str, List[int]] = {}
     users_to_notify: Dict[int, Dict[str, Any]] = {} 
@@ -121,4 +122,4 @@ async def build_active_and_limited_keywords_map(
     log(f"DEBUG (build_map): Final active_keyword_map: {active_keyword_map}", level="debug")
     log(f"DEBUG (build_map): Users marked for notification: {users_to_notify}", level="debug")
     
-    return active_keyword_map, users_to_notify 
+    return active_keyword_map, users_to_notify, user_keywords_by_filter

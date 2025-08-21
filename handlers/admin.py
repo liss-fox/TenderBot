@@ -5,13 +5,10 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.fsm.context import FSMContext
 from aiogram.exceptions import TelegramBadRequest
 from datetime import datetime, timedelta
-from db import approve_user, delete_user_by_id, get_user_by_db_id, get_all_users, get_user_name_by_telegram_id, \
-    get_all_keywords,get_all_subscriptions_data, update_subscription_price 
+from db import delete_user_by_id, get_user_by_db_id, get_all_users, get_all_keywords
 from db import get_user_info_by_internal_id
 from keyboards import (
-    get_menu, 
-    generate_users_keyboard,
-    get_payment_cards_list_keyboard
+    generate_users_keyboard
 )
 from db_subscriptions import (
     add_user_subscription,  
@@ -22,9 +19,6 @@ from db_subscriptions import (
     get_active_user_subscription,
     deactivate_user_subscription,
     get_all_active_subscriptions_for_admin
-)
-from db_payment_cards import (
-    get_all_active_payment_cards
 )
 from utils.subscription_utils import activate_subscription_change_for_user
 from config import ADMIN_IDS
@@ -88,14 +82,14 @@ async def show_user_details(callback: CallbackQuery):
     id, telegram_id, first_name, last_name, phone, comment, is_approved, created_at = user
 
     text = (
-        f"<b>👤 Информация о пользователе:</b>\n\n"
-        f"<b>ID:</b> {id}\n"
-        f"<b>Имя:</b> {first_name}\n"
-        f"<b>Фамилия:</b> {last_name}\n"
-        f"<b>Телефон:</b> {phone}\n"
-        f"<b>Комментарий:</b> {comment}\n"
-        f"<b>Одобрен:</b> {'✅' if is_approved else '❌'}\n"
-        f"<b>Создан:</b> {created_at}"
+        f"**👤 Информация о пользователе:**\n\n"
+        f"**ID:** {id}\n"
+        f"**Имя:** {first_name}\n"
+        f"**Фамилия:** {last_name}\n"
+        f"**Телефон:** {phone}\n"
+        f"**Комментарий:** {comment}\n"
+        f"**Одобрен:** {'✅' if is_approved else '❌'}\n"
+        f"**Создан:** {created_at}"
     )
 
     # Клавиатура
@@ -109,7 +103,7 @@ async def show_user_details(callback: CallbackQuery):
         ]
     ])
 
-    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
     await callback.answer()
 
 
@@ -322,7 +316,7 @@ async def handle_activate_operation(callback: CallbackQuery, bot: Bot):
     if activation_success:
         await delete_pending_operation(internal_user_id, operation_type) # Удаляем ожидающую операцию после успешной активации
         try:
-            await bot.send_message(chat_id=user_telegram_id, text=message_to_user, parse_mode="Markdown", reply_markup=get_menu())
+            await bot.send_message(chat_id=user_telegram_id, text=message_to_user, parse_mode="Markdown")
         except Exception as e:
             log(f"ERROR: Could not notify user {user_telegram_id} about successful {operation_type} activation: {e}", level="error")
         await callback.message.answer(message_to_admin)
@@ -415,8 +409,7 @@ async def handle_decline_operation(callback: CallbackQuery, bot: Bot):
             await bot.send_message(
                 chat_id=user_telegram_id,
                 text=message_to_user,
-                parse_mode="Markdown",
-                reply_markup=get_menu()
+                parse_mode="Markdown"
             )
         except Exception as e:
             log(f"ERROR: Could not notify user {user_telegram_id} about declined {operation_type} payment: {e}", level="error")

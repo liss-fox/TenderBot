@@ -53,3 +53,7 @@ class CardManagementStates(StatesGroup):
     confirming_add_card = State()   # Подтверждение добавления карты
     viewing_card_details = State()  # Просмотр деталей конкретной карты
     confirming_delete_card = State() # Подтверждение удаления карты
+
+class FilterPriceStates(StatesGroup):
+    awaiting_min_price = State()
+    awaiting_max_price = State()

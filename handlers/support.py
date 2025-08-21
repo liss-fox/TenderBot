@@ -22,7 +22,7 @@ from keyboards import (
 )
 from states import AdminStates
 
-@support_router.message(F.text == "✉️ Связь с поддержкой")
+@support_router.message(F.text == "/support")
 async def contact_admin_start(message: Message, state: FSMContext):
     user_telegram_id = message.from_user.id
     log(f"Пользователь {user_telegram_id} инициировал связь с поддержкой.", level="info")

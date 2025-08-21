@@ -3,11 +3,11 @@ import datetime
 from config import UPDATE_INTERVAL_SECONDS
 from logger import log
 from parcer import sync_lots_and_announcements
-from db import init_db
+from db import init_db_async
 
 async def run_parcer_loop(bot):
     log("Инициализация базы тендеров...")
-    init_db()
+    await init_db_async()
     log("База тендеров готова.")
 
     while True:

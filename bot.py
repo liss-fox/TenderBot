@@ -25,7 +25,7 @@ from handlers.subscriptions.renew_subscription import renew_subscription_router
 from handlers.subscriptions.subscription_menu import subscription_menu_router
 from download_goszakup_spec import download_spec_router
 
-from keyboards import get_menu, admin_menu
+from keyboards import admin_menu
 from middlewares import UserCheckMiddleware
 
 from parcer_runner import run_parcer_loop
@@ -60,7 +60,7 @@ async def start_handler(message: Message, state: FSMContext):
         await message.answer("👑 Добро пожаловать, Администратор.", reply_markup=admin_menu())
         return
     elif is_user_approved(telegram_id):
-        await message.answer("✅ Вы уже зарегистрированы и подтверждены. Добро пожаловать!", reply_markup=get_menu())
+        await message.answer("✅ Вы уже зарегистрированы и подтверждены. Добро пожаловать!")
     elif is_user_submit(telegram_id):
         await message.answer("🕒 Ваша заявка на регистрацию находится на рассмотрении.")
     else:

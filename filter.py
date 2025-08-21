@@ -6,31 +6,30 @@ from db import (
     get_all_filter_keywords_with_filter_ids, 
     get_filter_by_id, 
     get_user_id_by_filter_id, 
-    add_shown_lot,
-    add_shown_announcement,  
     get_all_announcements, 
-    save_matches_to_shown_tables, 
-    get_lot_regions,
-    get_filters_regions, 
-    get_all_raw_filter_keywords_with_user_ids,
-    save_filtered_items_to_shown_tables_batch,
+    save_matches_to_shown_tables_optimized,
+    get_filters_regions,
+    save_filtered_items_to_shown_tables_batch_optimized,
     get_all_keyword_by_filter_id,
-    get_regions_for_filter
-)
-from db_subscriptions import (
-    get_all_active_subscriptions_with_limits
+    get_regions_for_filter,
+    get_filter_amounts_for_filter
 )
 from db_mitwork_parcer import (
     get_mitwork_lots_by_announcement_id,
     get_all_mitwork_lots,
     get_all_mitwork_announcements
 )
-from notifications import send_keyword_limit_exceeded_notification
+from db_filter import (
+    get_filtered_goszakup_announcements,
+    get_filtered_mitwork_announcements,
+    get_shown_announcements_by_operation_id,
+    get_total_count_by_operation_id
+)
+from keyboards import create_matches_keyboard
 from bot_instance import bot
 from utils.filter_utils import get_active_filtered_keywords_map
-from keyboards import get_matches_keyboard
 from logger import parsing_log
-from config import ENABLE_ANNOUNCEMENTS_SYNC
+from config import ENABLE_ANNOUNCEMENTS_SYNC, ITEMS_PER_PAGE
 
 #####################################################
 
@@ -100,37 +99,6 @@ def filter_by_regions(filtered_lots: list[tuple[dict, int, str]]) -> list[tuple[
     return result
 
 
-async def send_lot_to_user(bot, user_id, lot, filter_data):
-    msg_text = (
-        f"🔔 <b>Новый лот!</b>\n"
-        f"📦 <b>Лот по совпадению с фильтром:</b> <b>{filter_data['name']}</b>\n\n"
-        f"📌 <b>Название:</b> {lot.get('name_ru')}\n"
-        f"📝 <b>Описание:</b> {lot.get('description_ru')}\n"
-        f"📦 <b>Количество:</b> {lot.get('count')}\n"
-        f"💰 <b>Сумма:</b> {lot.get('amount')} тг\n"
-        f"🏢 <b>Заказчик:</b> {lot.get('customer_name_ru')}\n"
-        f"🆔 <b>ID:</b> {lot.get('trd_buy_number_anno')}\n"
-        f"⚠️ <b>Признаки:</b> {lot.get('signs', 'нет данных')}"
-    )
-
-    trd_buy_number_anno = lot.get("trd_buy_number_anno", "").split("-")[0]
-    link = f"https://goszakup.gov.kz/ru/announce/index/{trd_buy_number_anno}"
-
-    buttons = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="🔗 Перейти на сайт", url=link),
-            InlineKeyboardButton(text="⭐ В избранное", callback_data=f"add_favorite:lot:{lot.get('id')}")
-        ]
-    ])
-
-
-    try:
-        await bot.send_message(chat_id=user_id, text=msg_text, parse_mode="HTML", reply_markup=buttons)
-        parsing_log(f"[FILTER] Лот ID {lot['id']} отправлен пользователю {user_id} по фильтру {filter_data['id']}")
-    except Exception as e:
-        parsing_log(f"Не удалось отправить лот пользователю {user_id}: {e}", level="error")
-
-
 async def filter_new_lots(new_lots: list, bot):
     parsing_log(f"[FILTER] Начинаем фильтрацию {len(new_lots)} новых лотов.")
 
@@ -162,7 +130,7 @@ async def filter_new_lots(new_lots: list, bot):
         ))
     
     # Вызываем новую функцию для пакетного сохранения всех показанных элементов ОДИН РАЗ после цикла
-    await save_filtered_items_to_shown_tables_batch(items_to_save_in_batch)
+    await save_filtered_items_to_shown_tables_batch_optimized(items_to_save_in_batch)
 
     parsing_log("[FILTER] Фильтрация объявлений завершена.")
 
@@ -235,6 +203,60 @@ async def filter_items_by_regions(filtered_items_by_keywords: List[Dict]) -> Lis
     return result
 
 
+async def filter_items_by_price(items: List[Dict]) -> List[Dict]:
+    filtered_by_price = []
+    
+    for item in items:
+        filter_id = item.get("filter_id")
+        source = item.get("source")
+        
+        if not filter_id or not source:
+            continue
+            
+        price_limits = await get_filter_amounts_for_filter(filter_id)
+        if not price_limits:
+            filtered_by_price.append(item)
+            continue
+            
+        min_amount = price_limits.get("min_amount")
+        max_amount = price_limits.get("max_amount")
+        
+        def is_sum_match(checked_sum_str):
+            if not checked_sum_str:
+                return False
+            try:
+                checked_sum = float(checked_sum_str)
+                if min_amount is not None and checked_sum < min_amount:
+                    return False
+                if max_amount is not None and checked_sum > max_amount:
+                    return False
+                return True
+            except (ValueError, TypeError):
+                return False
+
+        match_found = False
+        
+        # Проверяем по лоту (если это Mitwork)
+        if source == "mitwork":
+            lot_sum = item["original_data"]["lot"].get("lot_sum")
+            if is_sum_match(lot_sum):
+                match_found = True
+        
+        # Если по лоту не подошло, или это Goszakup, проверяем общую сумму
+        if not match_found:
+            if source == "goszakup":
+                announcement_sum = item["original_data"].get("total_sum")
+                if is_sum_match(announcement_sum):
+                    match_found = True
+            elif source == "mitwork":
+                announcement_sum = item["original_data"]["announcement"].get("total_sum")
+                if is_sum_match(announcement_sum):
+                    match_found = True
+
+        if match_found:
+            filtered_by_price.append(item)
+        
+    return filtered_by_price
 
 async def send_announcement_to_user(bot, user_id, announcement, filter_data):
     source = announcement.get("source", "unknown") 
@@ -251,11 +273,11 @@ async def send_announcement_to_user(bot, user_id, announcement, filter_data):
     }.get(source, "Неизвестно")
 
     msg_text = (
-        f"🔔 <b>Новое объявление по фильтру:</b> <i>{filter_data['name']}</i>\n\n"
-        f"🌐 <b>Источник:</b> {source_display_name}\n" 
-        f"📌 <b>Название:</b>\n{announcement.get('name_ru', '—')}\n\n"
-        f"📅 <b>Подача заявок:</b>\nс <code>{announcement.get('start_date', '—')}</code> до <code>{announcement.get('end_date', '—')}</code>\n"
-        f"💰 <b>Сумма:</b> <code>{announcement.get('total_sum', '—')} ₸</code>\n"
+        f"🔔 *Новое объявление по фильтру:* _{filter_data['name']}_\n\n"
+        f"🌐 *Источник:* {source_display_name}\n" 
+        f"📌 *Название:*\n{announcement.get('name_ru', '—')}\n\n"
+        f"📅 *Подача заявок:*\nс `{announcement.get('start_date', '—')}` до `{announcement.get('end_date', '—')}`\n"
+        f"💰 *Сумма:* `{announcement.get('total_sum', '—')} ₸`\n"
     )
 
     if source == "goszakup":
@@ -267,9 +289,9 @@ async def send_announcement_to_user(bot, user_id, announcement, filter_data):
         region_name = announcement.get("region_name", "неизвестно")
         signs = announcement.get("signs", "нет данных")
         msg_text += (
-            f"🌍 <b>Регион:</b> {region_name}\n"
-            f"🆔 <b>ID:</b> <code>{announcement_id_for_callbacks}</code>\n"
-            f"🏷 <b>Признаки:</b> {signs}"
+            f"🌍 *Регион:* {region_name}\n"
+            f"🆔 *ID:* `{announcement_id_for_callbacks}`\n"
+            f"🏷 *Признаки:* {signs}"
         )
 
     elif source == "mitwork":
@@ -278,13 +300,13 @@ async def send_announcement_to_user(bot, user_id, announcement, filter_data):
         spec_callback_data = f"get_spec_mitwork:{announcement_id_for_callbacks}"
         favorite_callback_data = f"add_favorite:announcement:{announcement_id_for_callbacks}"
 
-        msg_text += f"🆔 <b>ID объявления:</b> <code>{announcement_id_for_callbacks}</code>\n"
+        msg_text += f"🆔 *ID объявления:* `{announcement_id_for_callbacks}`\n"
         
         # Получаем лоты по внешнему ID объявления Mitwork
         mitwork_lots = await get_mitwork_lots_by_announcement_id(announcement_id_for_callbacks)
         
         if mitwork_lots:
-            msg_text += "\n---\n<b>Детали лотов:</b>\n"
+            msg_text += "\n---\n*Детали лотов:*\n"
             
             # Определяем, сколько лотов будем показывать
             display_limit = 3
@@ -292,17 +314,17 @@ async def send_announcement_to_user(bot, user_id, announcement, filter_data):
             
             for i, lot in enumerate(lots_to_display):
                 msg_text += (
-                f"\n✨ <b>Лот {i+1}</b>\n" # Добавляем звездочку для визуального выделения
-                f"  📄 **Предмет:** {lot.get('name_ru', '—')}\n" # Явное указание "Предмет"
-                f"  💰 **Сумма:** <code>{lot.get('lot_sum', '—')} ₸</code>\n"
+                f"\n✨ **Лот {i+1}**\n"
+                f"  📄 **Предмет:** {lot.get('name_ru', '—')}\n"
+                f"  💰 **Сумма:** `{lot.get('lot_sum', '—')} ₸`\n"
                 f"  🌍 **Регион:** {lot.get('region_name', '—')}\n"
             )
             
             # Если лотов больше, чем лимит, добавляем сообщение о просмотре остальных на сайте
             if len(mitwork_lots) > display_limit:
-                msg_text += f"<i>...и еще {len(mitwork_lots) - display_limit} лот(-а/-ов). Полный список на сайте.</i>\n"
+                msg_text += f"_...и еще {len(mitwork_lots) - display_limit} лот(-а/-ов). Полный список на сайте._\n"
         else:
-            msg_text += "\n---\n<i>Лоты для этого объявления не найдены.</i>\n"
+            msg_text += "\n---\n_Лоты для этого объявления не найдены._\n"
 
     else:
         parsing_log(f"WARNING: Неизвестный источник объявления: {source} для ID {announcement_id_for_callbacks}", level="warning")
@@ -313,9 +335,9 @@ async def send_announcement_to_user(bot, user_id, announcement, filter_data):
         region_name = announcement.get("region_name", "неизвестно")
         signs = announcement.get("signs", "нет данных")
         msg_text += (
-            f"🌍 <b>Регион:</b> {region_name}\n"
-            f"🆔 <b>ID:</b> <code>{announcement_id_for_callbacks}</code>\n"
-            f"🏷 <b>Признаки:</b> {signs}"
+            f"🌍 *Регион:* {region_name}\n"
+            f"🆔 *ID:* `{announcement_id_for_callbacks}`\n"
+            f"🏷 *Признаки:* {signs}"
         )
 
     buttons = InlineKeyboardMarkup(inline_keyboard=[
@@ -329,7 +351,7 @@ async def send_announcement_to_user(bot, user_id, announcement, filter_data):
     ])
 
     try:
-        await bot.send_message(chat_id=user_id, text=msg_text, parse_mode="HTML", reply_markup=buttons)
+        await bot.send_message(chat_id=user_id, text=msg_text, parse_mode="Markdown", reply_markup=buttons)
         parsing_log(f"[FILTER] Объявление ID {announcement_id_for_callbacks} (Источник: {source}) отправлено пользователю {user_id} по фильтру {filter_data['id']}")
     except Exception as e:
         parsing_log(f"Не удалось отправить объявление пользователю {user_id}: {e}", level="error")
@@ -370,13 +392,17 @@ async def filter_new_announcements_goszakup(new_announcements: List[Dict], bot):
     filtered_by_keywords = await filter_items_by_keywords(items_for_keyword_filter, active_and_limited_keyword_map)
     parsing_log(f"[GOSZAKUP_FILTER] После фильтрации по ключевым словам осталось {len(filtered_by_keywords)} записей.")
 
-    # 4. Фильтруем по регионам
-    filtered_by_region = await filter_items_by_regions(filtered_by_keywords)
+    # 4. Фильтруем по цене
+    filtered_by_price = await filter_items_by_price(filtered_by_keywords)
+    parsing_log(f"[GOSZAKUP_FILTER] После фильтрации по цене осталось {len(filtered_by_price)} записей.")
+
+    # 5. Фильтруем по регионам
+    filtered_by_region = await filter_items_by_regions(filtered_by_price)
     parsing_log(f"[GOSZAKUP_FILTER] После фильтрации по регионам осталось {len(filtered_by_region)} записей.")
     
     items_to_save_in_batch = []
     
-    # 5. Отправляем отфильтрованные элементы и готовим для сохранения в shown_announcements
+    # 6. Отправляем отфильтрованные элементы и готовим для сохранения в shown_announcements
     for item in filtered_by_region:
         # Получаем данные из унифицированного item_for_filter
         ann = item["original_data"]
@@ -404,13 +430,12 @@ async def filter_new_announcements_goszakup(new_announcements: List[Dict], bot):
     
     # Сохраняем показанные элементы в базу данных
     if items_to_save_in_batch:
-        await save_filtered_items_to_shown_tables_batch(items_to_save_in_batch)
-        parsing_log(f"[GOSZAKUP_FILTER] Сохранено {len(items_to_save_in_batch)} Goszakup-элементов в таблицы показанных.")
+        inserted_count = await save_filtered_items_to_shown_tables_batch_optimized(items_to_save_in_batch)
+        parsing_log(f"[GOSZAKUP_FILTER] Сохранено {inserted_count} Goszakup-элементов в таблицы показанных.")
     else:
         parsing_log("[GOSZAKUP_FILTER] Нет Goszakup-элементов для сохранения в таблицы показанных.")
 
     parsing_log("[GOSZAKUP_FILTER] Фильтрация объявлений Goszakup завершена.")
-
 
 async def filter_new_items_mitwork(new_announcements: List[Dict], new_lots: List[Dict], bot):
     if not new_announcements and not new_lots:
@@ -438,48 +463,45 @@ async def filter_new_items_mitwork(new_announcements: List[Dict], new_lots: List
             parsing_log(f"WARNING: Лот {lot.get('lot_id')} не имеет соответствующего родительского объявления. Пропускаем.", level="warning")
             continue
 
-        # Формируем search_text для Mitwork (название объявления + название лота)
         search_text_mitwork = (
             parent_announcement.get("name_ru", "") + " " + lot.get("name_ru", "")
         ).lower()
 
-        # Формируем унифицированный item_for_filter для Mitwork (единица - лот)
         item_for_keyword_filter = {
             "source": "mitwork",
-            "type": "lot", # Тип "лот", так как фильтрация идет по лоту
-            "original_data": { # Сохраняем и родительское объявление, и сам лот
+            "type": "lot",
+            "original_data": {
                 "announcement": parent_announcement,
                 "lot": lot
             },
             "search_text": search_text_mitwork,
-            "region_code": lot.get("region_code", ""), # Регион берем из лота
-            "item_id_for_shown_table": lot.get("lot_id"), # ID лота для таблицы показанных
+            "region_code": lot.get("region_code", ""),
+            "item_id_for_shown_table": lot.get("lot_id"),
         }
         items_for_keyword_filter.append(item_for_keyword_filter)
 
     # 3. Фильтруем по ключевым словам, используя унифицированную функцию
-    filtered_by_keywords = await filter_items_by_keywords(
-        items_for_keyword_filter, 
-        active_and_limited_keyword_map
-    )
+    filtered_by_keywords = await filter_items_by_keywords(items_for_keyword_filter, active_and_limited_keyword_map)
     parsing_log(f"[MITWORK_FILTER] После фильтрации по ключевым словам осталось {len(filtered_by_keywords)} записей.")
 
     # 4. Фильтруем по регионам, используя унифицированную функцию
     filtered_by_region = await filter_items_by_regions(filtered_by_keywords)
     parsing_log(f"[MITWORK_FILTER] После фильтрации по регионам осталось {len(filtered_by_region)} записей.")
     
+    # 5. Фильтруем по цене, используя унифицированную функцию
+    filtered_by_price = await filter_items_by_price(filtered_by_region)
+    parsing_log(f"[MITWORK_FILTER] После фильтрации по цене осталось {len(filtered_by_price)} записей.")
+    
     items_to_save_in_batch = []
     
-    # 5. Отправляем отфильтрованные элементы и готовим для сохранения в shown_announcements
-    for item in filtered_by_region:
-        # Получаем данные из унифицированного item_for_filter
-        original_ann = item["original_data"]["announcement"] # Оригинальное объявление
-        original_lot = item["original_data"]["lot"] # Оригинальный лот
+    # 6. Отправляем отфильтрованные элементы и готовим для сохранения в shown_announcements
+    for item in filtered_by_price:
+        original_ann = item["original_data"]["announcement"]
+        original_lot = item["original_data"]["lot"]
         filter_id = item["filter_id"]
         keyword = item["keyword"]
         item_id_for_shown_table = item["item_id_for_shown_table"] # Это ID лота Mitwork
 
-        # Получаем данные фильтра и user_id (эти функции универсальны)
         filter_data = await get_filter_by_id(filter_id) 
         user_id_from_filter = await get_user_id_by_filter_id(filter_id)
         
@@ -487,14 +509,11 @@ async def filter_new_items_mitwork(new_announcements: List[Dict], new_lots: List
             parsing_log(f"WARNING: Пропущен Mitwork-элемент {item_id_for_shown_table} из-за отсутствия данных фильтра или пользователя.", level="warning")
             continue
 
-        # Отправляем лот пользователю (этот пункт пока оставляем заглушкой, как договорились)
-        # Здесь send_announcement_to_user должна уметь обрабатывать данные лота
         await send_announcement_to_user(bot, user_id_from_filter, original_ann, filter_data)
         
-
         if item["type"] == "lot":
             items_to_save_in_batch.append((
-                {"type": "lot", "lot_id": item_id_for_shown_table}, # ИСправлено: ключ lot_id
+                {"type": "lot", "lot_id": item_id_for_shown_table},
                 filter_id, 
                 keyword
             ))
@@ -504,15 +523,13 @@ async def filter_new_items_mitwork(new_announcements: List[Dict], new_lots: List
                 filter_id, 
                 keyword
             ))
-        # Можно добавить else для логирования неизвестных типов, если это возможно
         else:
             parsing_log(f"WARNING: Неизвестный тип элемента '{item['type']}' для сохранения в показанные. Пропускаем.", level="warning")
             continue
     
-    # Сохраняем показанные элементы в базу данных
     if items_to_save_in_batch:
-        await save_filtered_items_to_shown_tables_batch(items_to_save_in_batch)
-        parsing_log(f"[MITWORK_FILTER] Сохранено {len(items_to_save_in_batch)} Mitwork-элементов (лотов) в таблицы показанных.")
+        inserted_count = await save_filtered_items_to_shown_tables_batch_optimized(items_to_save_in_batch)
+        parsing_log(f"[MITWORK_FILTER] Сохранено {inserted_count} Mitwork-элементов (лотов) в таблицы показанных.")
     else:
         parsing_log("[MITWORK_FILTER] Нет Mitwork-элементов (лотов) для сохранения в таблицы показанных.")
 
@@ -530,7 +547,18 @@ async def find_and_show_initial_matches(bot, user_id: int, filter_id: int):
         return
     keywords_lower_for_filter = [kw.lower() for kw in keywords_for_filter]
 
-    regions_for_filter = await get_regions_for_filter(filter_id) # [region_codes]
+    regions_for_filter = await get_regions_for_filter(filter_id)
+    
+    price_limits = await get_filter_amounts_for_filter(filter_id)
+    
+    # Проверка на NoneType
+    if price_limits:
+        min_amount = price_limits.get("min_amount")
+        max_amount = price_limits.get("max_amount")
+    else:
+        # Если ограничений нет, устанавливаем значения None
+        min_amount = None
+        max_amount = None
 
     progress_message = await bot.send_message(user_id, "🔍 Начинаю поиск совпадений. Это может занять некоторое время...")
     progress_message_id = progress_message.message_id
@@ -545,158 +573,84 @@ async def find_and_show_initial_matches(bot, user_id: int, filter_id: int):
         except Exception as e:
             parsing_log(f"WARNING: Не удалось обновить сообщение о прогрессе для user {user_id}, msg_id {progress_message_id}: {e}", level="warning")
 
-    await _update_progress_status("Загрузка объявлений и лотов из базы...")
+    await _update_progress_status("Загрузка и фильтрация объявлений из базы...")
 
-    all_announcements = []
-    all_mitwork_lots = []
-    all_mitwork_announcements_map = {} # Для быстрого доступа к родительским объявлениям Mitwork
+    all_goszakup_announcements = await get_filtered_goszakup_announcements(
+        keywords=keywords_lower_for_filter,
+        regions=regions_for_filter,
+        min_amount=min_amount,
+        max_amount=max_amount
+    )
+    if not all_goszakup_announcements:
+        parsing_log(f"DEBUG: Goszakup вернул пустой список. Проверяем переменные. regions: {regions_for_filter}, keywords: {keywords_lower_for_filter}", level="debug")
 
-    if ENABLE_ANNOUNCEMENTS_SYNC:
-        all_announcements = await get_all_announcements()
-        all_mitwork_lots = await get_all_mitwork_lots()
-        all_mitwork_announcements_raw = await get_all_mitwork_announcements()
-        all_mitwork_announcements_map = {str(ann.get("announcement_id")): ann for ann in all_mitwork_announcements_raw if ann.get("announcement_id") is not None}
+    parsing_log(f"DEBUG: Найдено {len(all_goszakup_announcements)} объявлений Goszakup.", level="debug")
 
 
-    await _update_progress_status("Обработка данных (это может занять некоторое время)...")
-
-    current_filter_keyword_map: Dict[str, List[int]] = {kw: [filter_id] for kw in keywords_lower_for_filter}
-
-    current_filter_regions_map: Dict[int, List[str]] = {filter_id: regions_for_filter}
-
-    items_for_filter_processing: List[Dict] = []
-
-    # 1. Подготовка Goszakup объявлений в унифицированный формат
-    for ann in all_announcements:
-        search_text_goszakup = (ann.get("name_ru", "") + " " + ann.get("description_ru", "")).lower()
-        items_for_filter_processing.append({
-            "source": "goszakup",
-            "type": "announcement",
-            "original_data": ann,
-            "search_text": search_text_goszakup,
-            "region_code": ann.get("region_code", ""),
-            "item_id_for_shown_table": ann.get("announcement_id"),
-            "filter_id": filter_id, 
-            "keyword": "" 
-        })
-    
-    # 2. Подготовка Mitwork лотов в унифицированный формат
-    parsing_log(f"DEBUG: Начинаем обработку {len(all_mitwork_lots)} лотов Mitwork.", level="debug")
-    for lot in all_mitwork_lots:
-        lot_announcement_id = str(lot.get("announcement_id")) # Убедимся, что ID лота тоже строка
-        parent_announcement = all_mitwork_announcements_map.get(lot_announcement_id)
-        
-        if not parent_announcement:
-            parsing_log(f"WARNING: Лот {lot.get('lot_id', 'Неизвестный ID лота')} не имеет родительского объявления Mitwork. Пропускаем.", level="warning")
-            continue
-
-        search_text_mitwork = (
-            parent_announcement.get("name_ru", "") + " " + lot.get("name_ru", "")
-        ).lower()
-
-        items_for_filter_processing.append({
-            "source": "mitwork",
-            "type": "lot",
-            "original_data": {
-                "announcement": parent_announcement,
-                "lot": lot
-            },
-            "search_text": search_text_mitwork,
-            "region_code": lot.get("region_code", ""),
-            "item_id_for_shown_table": lot.get("lot_id"),
-            "filter_id": filter_id,
-            "keyword": ""
-        })
-
-    matched_by_keywords = await filter_items_by_keywords(items_for_filter_processing, current_filter_keyword_map)
-    parsing_log(f"[INITIAL_MATCH] После фильтрации по ключевым словам для filter {filter_id} осталось {len(matched_by_keywords)} записей.")
+    all_mitwork_announcements = await get_filtered_mitwork_announcements(
+        keywords=keywords_lower_for_filter,
+        regions=regions_for_filter,
+        min_amount=min_amount,
+        max_amount=max_amount
+    )
+    parsing_log(f"DEBUG: Найдено {len(all_mitwork_announcements)} объявлений Mitwork.", level="debug")
 
     final_filtered_items = []
-    seen_mitwork_announcement_ids = set() 
+    
+    keyword_placeholder = "-"
 
-    if current_filter_regions_map.get(filter_id): # Если для данного filter_id есть регионы
-         for item in matched_by_keywords:
-            if item.get("filter_id") == filter_id:
-                item_region_code = item.get("region_code", "")
-                filter_region_codes = current_filter_regions_map.get(filter_id, [])
-                
-                should_add_item = False
-                if not filter_region_codes:
-                    should_add_item = True
-                else:
-                    for filter_reg_code in filter_region_codes:
-                        if item_region_code.startswith(filter_reg_code[:2]):
-                            should_add_item = True
-                            break
+    for item in all_goszakup_announcements:
+        final_filtered_items.append({
+            "source": item.get("source"),
+            "type": "announcement",
+            "original_data": item,
+            "search_text": item.get("name_ru", ""),
+            "region_code": item.get("region_code", ""),
+            "item_id_for_shown_table": item.get("announcement_id"),
+            "filter_id": filter_id, 
+            "keyword": keyword_placeholder
+        })
 
-                if should_add_item:
-                    if item["type"] == "announcement": # Это объявление Госзакупок
-                        final_filtered_items.append(item)
-                    elif item["type"] == "lot": # Это Mitwork лот
-                        parent_announcement = item["original_data"]["announcement"] # Получаем головное объявление
-                        
-                        # Добавляем только если это объявление Mitwork ещё не было добавлено
-                        if parent_announcement["announcement_id"] not in seen_mitwork_announcement_ids:
-                            # Создаем новую запись для родительского объявления
-                            # Важно: тут нужно сохранить родительский announcement_id и source 'mitwork'
-                            final_filtered_items.append({
-                                "source": "mitwork",
-                                "type": "announcement", # Теперь это тоже "announcement"
-                                "original_data": parent_announcement, # Сохраняем данные родительского объявления
-                                "search_text": parent_announcement.get("name_ru", "").lower(), # Поисковый текст для объявления
-                                "region_code": parent_announcement.get("region_code", ""), # Регион из объявления
-                                "item_id_for_shown_table": parent_announcement.get("announcement_id"), # ID родительского объявления Mitwork
-                                "filter_id": filter_id,
-                                "keyword": item["keyword"] # Ключевое слово, по которому совпало
-                            })
-                            seen_mitwork_announcement_ids.add(parent_announcement["announcement_id"])
-    else: # Если регионов нет, мы попадаем сюда.
-        seen_mitwork_announcement_ids = set() 
-        for item in matched_by_keywords:
-            if item["type"] == "announcement":
-                final_filtered_items.append(item)
-            elif item["type"] == "lot":
-                parent_announcement = item["original_data"]["announcement"]
-                if parent_announcement["announcement_id"] not in seen_mitwork_announcement_ids:
-                    final_filtered_items.append({
-                        "source": "mitwork",
-                        "type": "announcement",
-                        "original_data": parent_announcement,
-                        "search_text": parent_announcement.get("name_ru", "").lower(),
-                        "region_code": parent_announcement.get("region_code", ""),
-                        "item_id_for_shown_table": parent_announcement.get("announcement_id"),
-                        "filter_id": filter_id,
-                        "keyword": item["keyword"]
-                    })
-                    seen_mitwork_announcement_ids.add(parent_announcement["announcement_id"])
+    for item in all_mitwork_announcements:
+        final_filtered_items.append({
+            "source": item.get("source"),
+            "type": "announcement",
+            "original_data": item,
+            "search_text": item.get("name_ru", ""),
+            "region_code": item.get("region_code", ""),
+            "item_id_for_shown_table": item.get("announcement_id"),
+            "filter_id": filter_id, 
+            "keyword": keyword_placeholder
+        })
+
+    parsing_log(f"[INITIAL_MATCH] После фильтрации для filter {filter_id} осталось {len(final_filtered_items)} записей.")
+
+    operation_id = int(datetime.now().timestamp())
+    
+    # Добавляем operation_id в каждый элемент списка перед сохранением
+    for item in final_filtered_items:
+        item["operation_id"] = operation_id
+
+    await save_matches_to_shown_tables_optimized(user_id, filter_id, final_filtered_items, operation_id)
+
+    await show_initial_matches(bot, user_id, operation_id)
 
 
-    parsing_log(f"[INITIAL_MATCH] После фильтрации по регионам для filter {filter_id} осталось {len(final_filtered_items)} записей.")
+async def show_initial_matches(bot, user_id: int, operation_id: int):
+    items_for_first_page = await get_shown_announcements_by_operation_id(operation_id, page=1, items_per_page=ITEMS_PER_PAGE)
+    total_count = await get_total_count_by_operation_id(operation_id)
+    
+    if total_count == 0:
+        await bot.send_message(user_id, "❌ Поиск завершен. Совпадений не найдено.")
+        return
 
-    await save_matches_to_shown_tables(user_id, filter_id, final_filtered_items)
-
-    if final_filtered_items:
-        final_text = f"✅ Поиск завершен! Найдено совпадений: {len(final_filtered_items)}"
-        keyboard = await get_matches_keyboard(user_id=user_id, filter_id=filter_id, page=1)
-        try:
-            await bot.edit_message_text(
-                chat_id=user_id,
-                message_id=progress_message_id,
-                text=final_text
-            )
-            await bot.send_message(user_id, "Используйте кнопки ниже для просмотра:", reply_markup=keyboard)
-        except Exception as e:
-            parsing_log(f"WARNING: Не удалось отредактировать финальное сообщение о прогрессе (есть совпадения): {e}", level="warning")
-            await bot.send_message(user_id, final_text, reply_markup=keyboard)
-    else:
-        final_text = "❌ Поиск завершен. Совпадений не найдено."
-        try:
-            await bot.edit_message_text(
-                chat_id=user_id,
-                message_id=progress_message_id,
-                text=final_text
-            )
-        except Exception as e:
-            parsing_log(f"WARNING: Не удалось отредактировать финальное сообщение о прогрессе (нет совпадений): {e}", level="warning")
-            await bot.send_message(user_id, final_text)
-
+    final_text = f"✅ Поиск завершен! Найдено совпадений: {total_count}"
+    
+    keyboard = await create_matches_keyboard(
+        items=items_for_first_page,
+        operation_id=operation_id,
+        total_count=total_count,
+        page=1
+    )
+    
+    await bot.send_message(user_id, final_text, reply_markup=keyboard)

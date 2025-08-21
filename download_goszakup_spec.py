@@ -176,23 +176,26 @@ async def download_file(session: aiohttp.ClientSession, url: str) -> str:
 
 
 # Главная функция-координатор
-async def get_specification_file(tender_id: str, progress_callback: Union[callable, None] = None) -> Union[str, None]:
+async def get_specification_file(tender_id: str, user_id: int, progress_callback: Union[callable, None] = None) -> Union[str, None]:
     """
     Скачивает файл спецификации, отслеживая прогресс и обрабатывая ошибки.
     """
-    if tender_id not in ACTIVE_DOWNLOADS:
-        ACTIVE_DOWNLOADS[tender_id] = {"status": "idle", "lock": asyncio.Lock()}
+    if user_id not in ACTIVE_DOWNLOADS:
+        ACTIVE_DOWNLOADS[user_id] = {}
 
-    current_lock = ACTIVE_DOWNLOADS[tender_id]["lock"]
+    if tender_id not in ACTIVE_DOWNLOADS[user_id]:
+        ACTIVE_DOWNLOADS[user_id][tender_id] = {"status": "idle", "lock": asyncio.Lock()}
+
+    current_lock = ACTIVE_DOWNLOADS[user_id][tender_id]["lock"]
 
     if current_lock.locked():
         return None
     
     async with current_lock:
-        if ACTIVE_DOWNLOADS[tender_id]["status"] == "completed":
+        if ACTIVE_DOWNLOADS[user_id][tender_id]["status"] == "completed":
             return None
         
-        ACTIVE_DOWNLOADS[tender_id]["status"] = "in_progress"
+        ACTIVE_DOWNLOADS[user_id][tender_id]["status"] = "in_progress"
         file_path = None
         session = None
 
@@ -228,12 +231,12 @@ async def get_specification_file(tender_id: str, progress_callback: Union[callab
             file_path = await download_file(session, file_url)
             await update_progress_if_needed("download", "✅")
 
-            ACTIVE_DOWNLOADS[tender_id]["status"] = "completed"
+            ACTIVE_DOWNLOADS[user_id][tender_id]["status"] = "completed"
             return file_path
 
         except (ValueError, aiohttp.ClientError, asyncio.TimeoutError) as e:
             log(f"[SPEC] Ошибка в процессе загрузки спецификации для ID={tender_id}: {e}", level="error")
-            ACTIVE_DOWNLOADS[tender_id]["status"] = "failed"
+            ACTIVE_DOWNLOADS[user_id][tender_id]["status"] = "failed"
             # Если произошла ошибка, мы можем пометить текущий этап как ❌
             # Код для этого находится в обработчике `handle_get_spec`
             raise e
@@ -241,7 +244,7 @@ async def get_specification_file(tender_id: str, progress_callback: Union[callab
         except Exception as e:
             # Ловим любые другие непредвиденные ошибки
             log(f"[SPEC] Непредвиденная ошибка в процессе загрузки: {e}", level="critical")
-            ACTIVE_DOWNLOADS[tender_id]["status"] = "failed"
+            ACTIVE_DOWNLOADS[user_id][tender_id]["status"] = "failed"
             raise e
 
         finally:
@@ -280,17 +283,21 @@ async def handle_link(message: Message):
 @download_spec_router.callback_query(F.data.startswith("get_spec:"))
 async def handle_get_spec(callback: CallbackQuery, bot):
     tender_id = callback.data.split(":")[1]
+    user_id = callback.from_user.id
 
-    if ACTIVE_DOWNLOADS.get(tender_id, {}).get("lock") and ACTIVE_DOWNLOADS[tender_id]["lock"].locked():
+    if ACTIVE_DOWNLOADS.get(user_id, {}).get(tender_id, {}).get("lock") and ACTIVE_DOWNLOADS[user_id][tender_id]["lock"].locked():
         await callback.answer("Загрузка уже выполняется. Пожалуйста, подождите...", show_alert=True)
         return
     
-    if ACTIVE_DOWNLOADS.get(tender_id, {}).get("status") == "completed":
+    if ACTIVE_DOWNLOADS.get(user_id, {}).get(tender_id, {}).get("status") == "completed":
         await callback.answer("Спецификация уже была успешно загружена ранее.", show_alert=True)
         return
     
-    if ACTIVE_DOWNLOADS.get(tender_id, {}).get("status") == "failed":
-        del ACTIVE_DOWNLOADS[tender_id]
+    if ACTIVE_DOWNLOADS.get(user_id, {}).get(tender_id, {}).get("status") == "failed":
+        del ACTIVE_DOWNLOADS[user_id][tender_id]
+        # Если у пользователя больше нет активных загрузок, можно очистить и его
+        if not ACTIVE_DOWNLOADS[user_id]:
+            del ACTIVE_DOWNLOADS[user_id]
 
     await callback.answer()
     
@@ -349,7 +356,7 @@ async def handle_get_spec(callback: CallbackQuery, bot):
     file_path = None
     try:
         # Вызываем главную функцию загрузки. Она вернет путь или выбросит исключение.
-        file_path = await get_specification_file(tender_id, progress_callback=progress_update)
+        file_path = await get_specification_file(tender_id, user_id, progress_callback=progress_update)
 
         if not file_path or not os.path.exists(file_path):
             await progress_update(message_override=f"❌ **Не удалось получить спецификацию для тендера** `{tender_id}`. Возможно, она отсутствует или произошла ошибка.")

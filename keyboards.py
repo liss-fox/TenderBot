@@ -4,54 +4,41 @@ from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
 from typing import Optional, Dict, List, Any, Callable
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config import USERS_PER_PAGE, ITEMS_PER_PAGE
-from db import get_shown_lots_by_filter_id, get_regions_for_filter, get_shown_announcements_by_filter_id
+from db import get_regions_for_filter, get_shown_announcements_by_filter_id, get_total_shown_announcements_count
 from datetime import datetime
 from regions_dict import REGION_CODES
+from logger import log
 
-
-
-def get_menu():
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="📂 Мои фильтры"), KeyboardButton(text="✨ Создать фильтр")],
-            [KeyboardButton(text="💰 Подписка") , KeyboardButton(text="📜 Избранные объявления")],
-            [KeyboardButton(text="✉️ Связь с поддержкой")]
-        ],
-        resize_keyboard=True,
-        one_time_keyboard=False,
-        input_field_placeholder="🚀 Воспользуйтесь меню:"
-    )
 
 def admin_menu():
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="💳 Карты")],
             [KeyboardButton(text="⚙️ Настройка тарифов"), KeyboardButton(text="🗝️ Ключевые слова")],
-            [KeyboardButton(text="📂 Мои фильтры"), KeyboardButton(text="✨ Создать фильтр")],
-            [KeyboardButton(text="📜 Избранные объявления"), KeyboardButton(text="📜 Логи")],
-            [KeyboardButton(text="✉️ Подписки")]
+            [KeyboardButton(text="✉️ Подписки"), KeyboardButton(text="📜 Логи")]
         ],
         resize_keyboard=True,
         one_time_keyboard=False,
-        input_field_placeholder="⚙️ Воспользуйтесь меню:"
+        input_field_placeholder="⚙️ Меню:"
     )
 
 def filter_options_keyboard():
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="🔎 Ключевое слово", callback_data="filter_keyword"),
+            InlineKeyboardButton(text="🔎 Ключевые слова", callback_data="filter_keyword"),
+        ],
+        [
+            InlineKeyboardButton(text="💰 Сумма", callback_data="filter_amount"),
             InlineKeyboardButton(text="🌍 Регион", callback_data="filter_region")
         ],
-        [
-            #InlineKeyboardButton(text="💰 Сумма", callback_data="filter_amount"),
-        ],
-        [
-            InlineKeyboardButton(text="✅ Применить фильтр", callback_data="apply_filter")
+        [   
+            InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_filter_editing"),
+            InlineKeyboardButton(text="✅ Применить", callback_data="apply_filter")
         ]
     ])
     return keyboard
 
-def keyword_filter_menu():
+def keyword_filter_menu(filter_id: int):
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="🌟 Добавить", callback_data="keyword_add"),
@@ -59,7 +46,7 @@ def keyword_filter_menu():
         ],
         [
             InlineKeyboardButton(text="🧹 Очистить все", callback_data="keyword_clear_confirm"),
-            InlineKeyboardButton(text="🔙 Назад", callback_data="back_to_filters")
+            InlineKeyboardButton(text="🔙 Назад", callback_data=f"back_to_filters:{filter_id}")
         ]
     ])
     return keyboard
@@ -112,42 +99,30 @@ def user_filters_keyboard(filters: list[dict]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
 
 
-async def get_matches_keyboard(user_id: int, filter_id: int, page: int = 1) -> InlineKeyboardMarkup:
-    announcements = await get_shown_announcements_by_filter_id(user_id, filter_id)
-
-    def parse_date(item):
-        if isinstance(item['shown_at'], str):
-            return datetime.fromisoformat(item['shown_at'])
-        return item['shown_at']
-
-    announcements.sort(key=parse_date, reverse=True)
-
-    total_pages = (len(announcements) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE
-
-    start = (page - 1) * ITEMS_PER_PAGE
-    end = start + ITEMS_PER_PAGE
-    current_items = announcements[start:end]
+async def create_matches_keyboard(items: List[Dict], operation_id: int, total_count: int, page: int = 1) -> InlineKeyboardMarkup:
+    total_pages = (total_count + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE
 
     keyboard_buttons = []
-    for item in current_items:
-        callback_data = f"show_match:{item['announcement_id']}:{filter_id}:{page}:{item['source']}"
-        keyboard_buttons.append([InlineKeyboardButton(text=item["title"], callback_data=callback_data)])
+    for item in items:
+        callback_data = f"show_match:{item['announcement_id']}:{item['filter_id']}:{page}:{item['source']}:{operation_id}"
+        keyboard_buttons.append([InlineKeyboardButton(text=item["search_text"], callback_data=callback_data)])
 
-    def get_nav_callback_data(direction: str):
-        if direction == "prev":
-            return f"no_action:prev" if page == 1 else f"filter_matches_page:{filter_id}:{page - 1}"
-        else:  # direction == "next"
-            return f"no_action:next" if page == total_pages else f"filter_matches_page:{filter_id}:{page + 1}"
+    nav_buttons = []
+    if page > 1:
+        nav_buttons.append(InlineKeyboardButton(text="⬅️ Назад", callback_data=f"filter_matches_page:{operation_id}:{page - 1}"))
 
-    nav_buttons = [
-        InlineKeyboardButton(text="⬅️ Назад", callback_data=get_nav_callback_data("prev")),
-        InlineKeyboardButton(text="Вперёд ➡️", callback_data=get_nav_callback_data("next"))
-    ]
-    keyboard_buttons.append(nav_buttons)
+    nav_buttons.append(InlineKeyboardButton(text=f"{page}/{total_pages}", callback_data="no_action"))
+
+    if page < total_pages:
+        nav_buttons.append(InlineKeyboardButton(text="Вперёд ➡️", callback_data=f"filter_matches_page:{operation_id}:{page + 1}"))
+
+    if nav_buttons:
+        keyboard_buttons.append(nav_buttons)
 
     keyboard_buttons.append([InlineKeyboardButton(text="🔙 Вернуться к фильтрам", callback_data="back_to_filter_list")])
 
     return InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+
 
 
 #############################################
@@ -388,5 +363,19 @@ def cancel_keyboard() -> InlineKeyboardMarkup:
 def admin_cancel_reply_keyboard(ticket_id: int) -> InlineKeyboardMarkup:
     buttons = [
         [InlineKeyboardButton(text="❌ Отмена ответа", callback_data=f"admin_cancel_reply:{ticket_id}")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+def canceling_the_creation_keyboard() -> InlineKeyboardMarkup:
+    buttons = [
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_filter_creation")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+###################################
+
+def cancel_filter_price_keyboard() -> InlineKeyboardMarkup:
+    buttons = [
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_filter_price_input")]
     ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
