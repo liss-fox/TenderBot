@@ -28,8 +28,8 @@ from download_goszakup_spec import download_spec_router
 from keyboards import admin_menu
 from middlewares import UserCheckMiddleware
 
-from parcer_runner import run_parcer_loop
-from proxy_manager import ProxyManager
+from parcer_runner import run_forever
+from proxy_manager import proxy_manager
 from subscription_cleaner import run_subscription_deactivation_logic
 
 
@@ -54,6 +54,10 @@ log("[✅] Бот создан")
 
 @dp.message(F.text == "/start")
 async def start_handler(message: Message, state: FSMContext):
+    if message.from_user is None:
+        await message.answer("❌ Не удалось определить пользователя. Пожалуйста, попробуйте снова.")
+        return
+    
     telegram_id = message.from_user.id
 
     if telegram_id in ADMIN_IDS:
@@ -73,7 +77,6 @@ async def main():
     global proxy_manager
 
     log("[⚙️] Инициализация ProxyManager...")
-    proxy_manager = ProxyManager() # Создаем экземпляр (синхронно)
     await proxy_manager.async_init() # Асинхронно инициализируем его
     log("[⚙️] ProxyManager инициализирован и готов к работе.")
 
@@ -102,7 +105,7 @@ async def main():
             if parcer_task is None or parcer_task.done(): 
                 if parcer_task is not None: # Логируем перезапуск, если задача уже была
                     log("[⚙️] Задача парсера завершилась или упала. Запускаю новую.")
-                parcer_task = asyncio.create_task(run_parcer_loop(bot))
+                parcer_task = asyncio.create_task(run_forever(bot))
                 log("[⚙️] Задача парсера запущена в фоне.")
 
             await dp.start_polling(bot) # Основной процесс, который может упасть

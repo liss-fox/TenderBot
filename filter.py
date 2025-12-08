@@ -288,10 +288,13 @@ async def send_announcement_to_user(bot, user_id, announcement, filter_data):
         
         region_name = announcement.get("region_name", "неизвестно")
         signs = announcement.get("signs", "нет данных")
+        supplier    = announcement.get("supplier", "").strip()
+
         msg_text += (
             f"🌍 *Регион:* {region_name}\n"
             f"🆔 *ID:* `{announcement_id_for_callbacks}`\n"
             f"🏷 *Признаки:* {signs}"
+            f"👤 *Поставщик:* {supplier if supplier else '—'}\n"
         )
 
     elif source == "mitwork":
@@ -436,6 +439,9 @@ async def filter_new_announcements_goszakup(new_announcements: List[Dict], bot):
         parsing_log("[GOSZAKUP_FILTER] Нет Goszakup-элементов для сохранения в таблицы показанных.")
 
     parsing_log("[GOSZAKUP_FILTER] Фильтрация объявлений Goszakup завершена.")
+
+
+
 
 async def filter_new_items_mitwork(new_announcements: List[Dict], new_lots: List[Dict], bot):
     if not new_announcements and not new_lots:

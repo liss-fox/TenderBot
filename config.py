@@ -21,7 +21,7 @@ SEM_LIMIT = 5 # Кол-во запросов к сайту за раз
 MAX_RETRIES = 3 # Кол-во попыток запросов к сайту
 RETRY_DELAY = 2  # Задержки между попытками
 
-TARGET_LOTS_COUNT = 2500  # Желаемое общее количество записей
+
 GOSZAKUP_TARGET_ANNOUNCEMENTS_COUNT = 2500  # Желаемое общее количество записей
 GOSZAKUP_BATCH_SIZE = 200            # Размер пакета для запросов к API
 PRIMARY_IMPORT_THRESHOLD = 10  # Если в БД <10 записей — считаем, что это первичный импорт
@@ -40,8 +40,7 @@ ENABLE_ENRICH_LOGS = False
 ENABLE_UPDATE_LOTS_LOGS = False
 ENABLE_UPDATE_ANNOUNCEMENTS_LOGS = False
 
-ENABLE_LOTS_SYNC = False  # если False — парсинг лотов отключен
-ENABLE_ANNOUNCEMENTS_SYNC = True  # если False — парсинг лотов отключен
+ENABLE_ANNOUNCEMENTS_SYNC = True  # если False — парсинг объявлений отключен
 
 LOG_DIR = "logs"                 # Папка для логов
 LOG_FILENAME = "bot.log"         # Имя основного лог-файла

@@ -12,7 +12,7 @@ from logger import log
 import tempfile
 
 
-from proxy_manager import ProxyManager
+from proxy_manager import proxy_manager
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:139.0) Gecko/20100101 Firefox/139.0",
@@ -20,60 +20,69 @@ HEADERS = {
 }
 
 
-async def fetch_and_parse_lot_html(lot_id: int) -> tuple[str | None, str | None]:
+async def fetch_and_parse_lot_html(
+    session: aiohttp.ClientSession,
+    lot_id: str,
+    max_wait_seconds: int = 30
+) -> tuple[str | None, str | None]:
+    """
+    Получает HTML страницы лота/объявления и извлекает region_code + signs.
+    """
     url = f"{BASE_URL_SITE}/{lot_id}"
 
-    proxy_manager = ProxyManager()
-    current_proxy = None
+    try:
+        current_proxy = await asyncio.wait_for(
+            proxy_manager.get_proxy(),
+            timeout=max_wait_seconds
+        )
+    except asyncio.TimeoutError:
+        log(f"[ENRICH] Таймаут ({max_wait_seconds}с) ожидания прокси для ID={lot_id}. "
+            f"Объявление придёт без региона.", level="warning")
+        return None, None
 
+    if not current_proxy:
+        log(f"[ENRICH] Прокси не получен для ID={lot_id} (возможно, все в бане).", level="info")
+        return None, None
+
+    # Теперь делаем запрос через уже открытый session
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            current_proxy = await proxy_manager.get_proxy()
-            if not current_proxy:
-                log(f"[FETCH][GOSZAKUP] Не удалось получить прокси для ID={lot_id}. Пропуск попытки {attempt}.", level="error")
-                await asyncio.sleep(RETRY_DELAY * attempt)
-                continue
+            async with session.get(
+                url,
+                proxy=current_proxy,
+                headers=HEADERS,
+                timeout=aiohttp.ClientTimeout(total=15)
+            ) as resp:
 
-            async with aiohttp.ClientSession(headers=HEADERS) as session: # Используем aiohttp.ClientSession
-                async with session.get(url, timeout=10, proxy=current_proxy) as resp:
-                    if resp.status == 200:
-                        html = await resp.text()
-                        if ENABLE_ENRICH_LOGS:
-                            log(f"[FETCH][GOSZAKUP] Успешно получен HTML для ID={lot_id} (попытка {attempt})")
-                        
-                        await proxy_manager.mark_proxy_success(current_proxy)
+                if resp.status == 200:
+                    html = await resp.text()
+                    await proxy_manager.mark_proxy_success(current_proxy)
+                    
+                    region_code = extract_region_code_from_html(html)
+                    signs = extract_signs_from_html(html)
+                    
+                    if ENABLE_ENRICH_LOGS:
+                        log(f"[ENRICH] Успешно: ID={lot_id} → регион {region_code}", level="debug")
+                    
+                    return region_code or None, signs or None
 
-                        region_code = extract_region_code_from_html(html)
-                        signs = extract_signs_from_html(html)
-                        return region_code, signs
+                else:
+                    log(f"[ENRICH] HTTP {resp.status} для ID={lot_id} (попытка {attempt})", level="warning")
+                    await proxy_manager.mark_proxy_failed(current_proxy)
 
-                    else:
-                        log(f"[FETCH] Ошибка HTTP {resp.status} для ID={lot_id} (попытка {attempt})", level="warning")
-                        await proxy_manager.mark_proxy_failed(current_proxy)
-                        current_proxy = None
-
-        except asyncio.TimeoutError:
-            log(f"[FETCH][GOSZAKUP] Таймаут при запросе ID={lot_id} (попытка {attempt}) через {current_proxy}", level="warning")
-            if current_proxy:
-                await proxy_manager.mark_proxy_failed(current_proxy)
-                current_proxy = None
-
-        except aiohttp.ClientError as e:
-            log(f"[FETCH][GOSZAKUP] Ошибка клиента aiohttp для ID={lot_id}: {e} (попытка {attempt}) через {current_proxy}", level="warning")
-            if current_proxy:
-                await proxy_manager.mark_proxy_failed(current_proxy)
-                current_proxy = None
+        except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+            log(f"[ENRICH] Ошибка сети для ID={lot_id} (попытка {attempt}): {e}", level="warning")
+            await proxy_manager.mark_proxy_failed(current_proxy)
 
         except Exception as e:
-            log(f"[FETCH][GOSZAKUP] Неизвестная ошибка при запросе ID={lot_id}: {e} (попытка {attempt}) через {current_proxy}", level="error")
-            if current_proxy:
-                await proxy_manager.mark_proxy_failed(current_proxy)
-                current_proxy = None
+            log(f"[ENRICH] Неизвестная ошибка для ID={lot_id}: {e}", level="error")
+            await proxy_manager.mark_proxy_failed(current_proxy)
 
         if attempt < MAX_RETRIES:
             await asyncio.sleep(RETRY_DELAY * attempt)
 
-    log(f"[FETCH] Не удалось получить HTML для ID={lot_id} после {MAX_RETRIES} попыток", level="error")
+    # Все попытки провалились
+    log(f"[ENRICH] Не удалось получить данные для ID={lot_id} после {MAX_RETRIES} попыток", level="warning")
     return None, None
 
 
@@ -102,6 +111,21 @@ def extract_region_code_from_html(html: str) -> str | None:
     log("[PARSE] Региональный код не найден в адресе", level="warning")
     return None
 
+def extract_invited_supplier_from_html(html: str) -> str | None:
+    """Извлекает название приглашённого поставщика."""
+    soup = BeautifulSoup(html, "html.parser")
+    
+    for th in soup.find_all("th", string=re.compile(r"Приглашенный\s+поставщик", re.I)):
+        td = th.find_next_sibling("td")
+        if not td:
+            continue
+        supplier = td.get_text(strip=True)
+        if supplier and supplier.lower() not in {"—", "-", "не указан", ""}:
+            return supplier
+    
+    log("[PARSE] Приглашённый поставщик не найден или пустой", level="info")
+    return None
+
 def extract_signs_from_html(html: str) -> str | None:
     soup = BeautifulSoup(html, "html.parser")
     label_cells = soup.find_all("th", string=re.compile("Признаки", re.I))
@@ -123,85 +147,109 @@ def extract_signs_from_html(html: str) -> str | None:
 
 
 
-def get_region_name_by_code(code: str) -> str | None:
+def get_region_name_by_code(code: str | None) -> str:
     if not code or len(code) < 9:
-        return None
-
+        return ""
+    
     prefix = code[:2]
-
     for region_code, region_name in REGION_CODES.items():
         if region_code.startswith(prefix):
             return region_name
+    
+    return ""
 
-    return None
 
+async def enrich_lots_with_region(items: list[dict], tender_type: str = "announcement") -> list[dict]:
+    """
+    Обогащает объявления регионами и признаками (signs).
+    Работает даже если все прокси в бане — просто возвращает без региона.
+    """
+    if tender_type != "announcement":
+        log(f"[ENRICH] Неподдерживаемый tender_type: {tender_type}", level="error")
+        return items
 
-async def enrich_lots_with_region(items: list[dict], tender_type: str) -> list[dict]:
+    if not items:
+        return items
+
     semaphore = asyncio.Semaphore(SEM_LIMIT)
 
-    async def enrich_lot(lot):
+    async def enrich_announcement(item: dict) -> dict:
         async with semaphore:
-            lot_main_id = lot.get("trd_buy_number_anno", "").split("-")[0]
+            ann_id = item.get("number_anno", "")
+            if "-" in ann_id:
+                ann_id = ann_id.split("-")[0]
+
+            if not ann_id:
+                return item
+
+            # Попытка получить прокси с таймаутом — не виснем вечно
             try:
-                region_code, signs = await fetch_and_parse_lot_html(lot_main_id)
-                lot["region_code"] = region_code or ""
-                lot["signs"] = signs or ""
-
-                region_name = get_region_name_by_code(region_code) if region_code else None
-                lot["region_name"] = region_name or ""
-
-                if region_code and region_name:
-                    if ENABLE_ENRICH_LOGS:
-                        log(f"[ENRICH] Лот ID={lot_main_id} - регион '{region_name}' ({region_code})")
-                else:
-                    log(f"[ENRICH] Лот ID={lot_main_id} - не удалось определить регион", level="warning")
-
-            except Exception as e:
-                log(f"[ENRICH] Ошибка при обработке лота ID={lot_main_id}: {e}", level="error")
-                lot["region_code"] = ""
-                lot["region_name"] = ""
-            return lot
-
-    async def enrich_announcement(item):
-        async with semaphore:
-            announcement_main_id = item.get("number_anno", "").split("-")[0]
-            try:
-                region_code, signs = await fetch_and_parse_lot_html(announcement_main_id)
-                item["region_code"] = region_code or ""
-                item["signs"] = signs or "" 
-
-                region_name = get_region_name_by_code(region_code) if region_code else None
-                item["region_name"] = region_name or ""
-
-                if region_code and region_name:
-                    if ENABLE_ENRICH_LOGS:
-                        log(f"[ENRICH] Объявление ID={announcement_main_id} - регион '{region_name}' ({region_code})")
-                else:
-                    log(f"[ENRICH] Объявление ID={announcement_main_id} - не удалось определить регион", level="warning")
-
-            except Exception as e:
-                log(f"[ENRICH] Ошибка при обработке объявления ID={announcement_main_id}: {e}", level="error")
+                proxy = await asyncio.wait_for(proxy_manager.get_proxy(), timeout=30)
+            except asyncio.TimeoutError:
+                log(f"[ENRICH] Нет доступных прокси для ID={ann_id} (таймаут 30с). Пропускаем регион.", level="info")
                 item["region_code"] = ""
                 item["region_name"] = ""
+                item["signs"] = ""
+                item["supplier"] = ""
+                return item
+
+            # Защита: если вдруг proxy_manager вернул None (хотя не должен)
+            if not proxy:
+                log(f"[ENRICH] Получен пустой прокси для ID={ann_id}", level="warning")
+                item["region_code"] = ""
+                item["region_name"] = ""
+                item["signs"] = ""
+                item["supplier"] = ""
+                return item
+            
+            # Делаем запрос через одну сессию
+            try:
+                async with aiohttp.ClientSession(headers=HEADERS, timeout=aiohttp.ClientTimeout(total=20)) as session:
+                    async with session.get(
+                        f"{BASE_URL_SITE}/{ann_id}",
+                        proxy=proxy
+                    ) as resp:
+
+                        if resp.status == 200:
+                            html = await resp.text()
+                            await proxy_manager.mark_proxy_success(proxy)
+
+                            region_code = extract_region_code_from_html(html)
+                            supplier = extract_invited_supplier_from_html(html)
+                            signs = extract_signs_from_html(html)
+
+                            item["region_code"] = region_code or ""
+                            item["region_name"] = get_region_name_by_code(region_code) or ""
+                            item["signs"] = signs or ""
+                            item["supplier"]    = supplier or ""
+
+
+                            if ENABLE_ENRICH_LOGS and region_code:
+                                log(f"[ENRICH] ID={ann_id} → регион: {item['region_name']} ({region_code})")
+                            return item
+
+                        else:
+                            log(f"[ENRICH] HTTP {resp.status} для ID={ann_id}", level="warning")
+                            await proxy_manager.mark_proxy_failed(proxy)
+
+            except Exception as e:
+                log(f"[ENRICH] Ошибка при запросе ID={ann_id}: {e}", level="warning")
+                if proxy:
+                    await proxy_manager.mark_proxy_failed(proxy)
+
+            # Если дошли сюда — не удалось
+            item["region_code"] = ""
+            item["region_name"] = ""
+            item["signs"] = ""
             return item
 
-    if tender_type == "lot":
-        tasks = [enrich_lot(item) for item in items]
-    elif tender_type == "announcement":
-        tasks = [enrich_announcement(item) for item in items]
-    else:
-        log(f"[ENRICH] Недоступный формат tender_type={tender_type}", level="error")
-        return items  # просто возвращаем без изменений
+    # Запускаем все задачи
+    log(f"[ENRICH] Запуск обогащения {len(items)} объявлений...")
+    enriched = await asyncio.gather(*(enrich_announcement(item) for item in items))
+    
+    log(f"[ENRICH] Обогащение завершено {len(enriched)} объявлений (регионы).")
+    return enriched
 
-    enriched_items = await asyncio.gather(*tasks)
-    log(f"[ENRICH] Обогащение завершено для {len(items)} {tender_type}(ов).")
-    return enriched_items
-
-
-async def process_html_enrichment_lots(lots: list[dict], bot):
-    enriched_lots = await enrich_lots_with_region(lots, "lot")
-    await save_tender_enrichment(enriched_lots, "lot")
-    await filter_new_lots(enriched_lots, bot)
 
 
 async def process_html_enrichment_announcements(new_items: list[dict], bot):

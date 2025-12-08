@@ -4,7 +4,8 @@ from collections import deque
 from typing import Dict, Any, Optional
 from logger import log
 from notifications import notify_admin_about_proxy_cooldown, notify_admin_all_proxies_down
-from bot_instance import bot
+from aiogram import Bot
+from bot_instance import bot 
 
 import db_proxy
 
@@ -22,28 +23,29 @@ class ProxyManager:
     def __new__(cls, *args, **kwargs):
         if cls._instance is None:
             cls._instance = super().__new__(cls)
-            cls._instance._is_initialized = False # Добавляем флаг инициализации
+            cls._instance._is_initialized = False
         return cls._instance
 
-    # Синхронный __init__ - только устанавливает начальные атрибуты
     def __init__(self):
-        if self._is_initialized:
-            return
-        
-        self.bot = bot
-        self.proxies: deque[Dict[str, Any]] = deque()
-        self.proxy_states: Dict[str, Dict[str, Any]] = {}
-        self.last_reload_time = 0
-        
-    # Асинхронный метод для выполнения инициализации, требующей await
-    async def async_init(self):
-        if self._is_initialized:
+        if hasattr(self, '_is_initialized') and self._is_initialized:
             return
 
-        log("Асинхронная инициализация ProxyManager...")
-        await self._load_proxies_from_db() # Загружаем прокси при старте
-        asyncio.create_task(self._reload_proxies_periodically()) # Запускаем фоновую задачу
-        self._is_initialized = True # Помечаем, что инициализация завершена
+        self.bot: Bot = bot
+        self.proxies: deque[dict[str, Any]] = deque()
+        self.proxy_states: Dict[str, Dict[str, Any]] = {}
+        self.last_reload_time = 0
+        self.notified_all_down = False  # ← ВАЖНО: флаг спама админа
+
+    async def async_init(self):
+        """Асинхронная инициализация — вызывать один раз при старте бота"""
+        async with self._lock:
+            if self._is_initialized:
+                return
+
+            log("Асинхронная инициализация ProxyManager...")
+            await self._load_proxies_from_db()
+            asyncio.create_task(self._reload_proxies_periodically())
+            self._is_initialized = True
 
     async def _load_proxies_from_db(self):
         """
@@ -97,112 +99,139 @@ class ProxyManager:
             await self._load_proxies_from_db()
 
     async def get_proxy(self) -> Optional[str]:
-        """
-        Возвращает доступный прокси из пула. Ждет, если все прокси недоступны.
-        """
         start_wait_time = time.time()
+
         while True:
             current_time = time.time()
 
+            # Перезагружаем, если пул пуст или прошло время
             if not self.proxies or (current_time - self.last_reload_time > PROXY_RELOAD_PROXIES_INTERVAL):
                 await self._load_proxies_from_db()
-                if not self.proxies:
-                    log("Все прокси недоступны или на кулдауне. Ожидание...", level="critical")
-                    asyncio.create_task(notify_admin_all_proxies_down(self.bot, list(self.proxies)))
-                    
-            if not self.proxies:
-                if (current_time - start_wait_time) > PROXY_MANAGER_MAX_WAIT_TIME:
-                    log(f"Не удалось получить прокси за {PROXY_MANAGER_MAX_WAIT_TIME / 60:.0f} минут. Выход из ожидания.", level="error")
-                    return None 
 
-                await asyncio.sleep(5)
+            # === Все прокси упали ===
+            if not self.proxies:
+                if not self.notified_all_down:
+                    self.notified_all_down = True
+                    log("Все прокси недоступны! Уведомляю админа...", level="critical")
+                    asyncio.create_task(notify_admin_all_proxies_down(self.bot, []))
+
+                if (current_time - start_wait_time) > PROXY_MANAGER_MAX_WAIT_TIME:
+                    log(f"Прокси не появились за {PROXY_MANAGER_MAX_WAIT_TIME // 60} мин.", level="error")
+                    return None
+
+                await asyncio.sleep(10)
                 continue
 
-            # Ищем доступный прокси
-            # Проходим по очереди, чтобы найти первый доступный, не блокированный и не истекший прокси
-            found_proxy = False
-            for _ in range(len(self.proxies)): # Проходим по всей текущей очереди
+            # === Прокси появились — сбрасываем флаг ===
+            if self.notified_all_down:
+                self.notified_all_down = False
+                log("Прокси снова доступны — снимаю критическое уведомление.", level="info")
+
+            # Ищем рабочий прокси
+            for _ in range(len(self.proxies)):
                 proxy_data = self.proxies.popleft()
                 proxy_url = proxy_data['proxy_url']
-                state = self.proxy_states.get(proxy_url, {}) # Берем состояние из нашего словаря
+                state = self.proxy_states.get(proxy_url, {})
 
-                # Проверяем на бан и истечение срока
-                banned_until = state.get('banned_until')
-                expires_at = proxy_data.get('expires_at')
-
-                if banned_until and current_time < banned_until:
-                    # Прокси еще "отдыхает", возвращаем его в конец очереди
+                # Пропускаем забаненные
+                if state.get('banned_until', 0) > current_time:
                     self.proxies.append(proxy_data)
                     continue
-                
+
+                # Пропускаем истёкшие
+                expires_at = proxy_data.get('expires_at')
                 if expires_at and current_time >= expires_at:
-                    log(f"Прокси {proxy_url} истёк ({time.ctime(expires_at)}), удаляем из пула.", level="warning")
-                    # Отмечаем как неактивный в БД и не используем
+                    log(f"Прокси {proxy_url} истёк — удаляю из пула.", level="warning")
                     asyncio.create_task(db_proxy.set_proxy_active_status(proxy_url, False))
                     continue
 
-                # Прокси доступен! Возвращаем его
-                self.proxies.append(proxy_data) # Возвращаем его в конец очереди для Round-Robin
-                found_proxy = True
+                # Прокси живой — возвращаем
+                self.proxies.append(proxy_data)
                 return proxy_url
 
-            if not found_proxy:
-                # Все прокси в очереди оказались на кулдауне или истекли, логируем и ждем
-                log("Все текущие прокси в очереди на кулдауне или истекли. Ожидание и перезагрузка...", level="warning")
-                await asyncio.sleep(5) # Ждем немного и попробуем снова, возможно, перезагрузка поможет
-                continue
-
-    async def mark_proxy_success(self, proxy_url: str):
-        """
-        Отмечает прокси как успешно использованный.
-        Сбрасывает счетчик ошибок и обновляет время последнего использования.
-        """
-        if proxy_url in self.proxy_states:
-            state = self.proxy_states[proxy_url]
-            if state['error_count'] > 0 or state['banned_until'] is not None:
-                log(f"Прокси {proxy_url} успешно использован, сбрасываю ошибки и снимаю бан.")
-            state['error_count'] = 0
-            state['banned_until'] = None
-            state['last_used_at'] = time.time()
-            asyncio.create_task(db_proxy.update_proxy_status(
-                proxy_url, state['error_count'], state['banned_until'], state['last_used_at']
-            ))
-        else:
-            # Это может произойти, если прокси был только что добавлен или удален из БД
-            log(f"Попытка пометить успешным неизвестный прокси: {proxy_url}", level="warning")
-            # Можно попробовать загрузить прокси еще раз
-            await self._load_proxies_from_db()
+            # Все в очереди плохие — ждём
+            await asyncio.sleep(10)
 
 
-    async def mark_proxy_failed(self, proxy_url: str):
+    async def mark_proxy_success(self, proxy_url: str | None) -> None:
+        if not proxy_url:
+            return
+
+        if proxy_url not in self.proxy_states:
+            log(f"[PROXY] Успех для неизвестного прокси (игнорируем): {proxy_url}", level="warning")
+            return
+
+        state = self.proxy_states[proxy_url]
+        was_problematic = state['error_count'] > 0 or state['banned_until'] is not None
+
+        state['error_count'] = 0
+        state['banned_until'] = None
+        state['last_used_at'] = time.time()
+
+        if was_problematic:
+            log(f"[PROXY] Прокси восстановлен после ошибок: {proxy_url}")
+
+        asyncio.create_task(
+            db_proxy.update_proxy_status(
+                proxy_url, 0, None, state['last_used_at']
+            )
+        )
+
+
+    async def mark_proxy_failed(self, proxy_url: str | None) -> None:
         """
         Отмечает прокси как неудачно использованный.
-        Увеличивает счетчик ошибок и, возможно, отправляет в "бан".
+        Увеличивает счётчик ошибок и при необходимости отправляет в бан.
         """
+        if not proxy_url:
+            # Если прокси None — это нормально (например, запрос без прокси), просто выходим
+            return
+
         if proxy_url not in self.proxy_states:
-            log(f"Попытка пометить неудачным неизвестный прокси: {proxy_url}", level="warning")
-            # Если прокси не найден (возможно, был удален из БД), ничего не делаем.
+            log(f"[PROXY] Попытка пометить неудачным неизвестный прокси: {proxy_url}", level="warning")
             return
 
         state = self.proxy_states[proxy_url]
         state['error_count'] += 1
-        log(f"Прокси {proxy_url} получил ошибку. Ошибок: {state['error_count']}/{PROXY_MAX_ERROR_COUNT}")
+        state['last_used_at'] = time.time()  # ← важно обновить!
+
+        log(f"[PROXY] Прокси {proxy_url} получил ошибку. Ошибок: {state['error_count']}/{PROXY_MAX_ERROR_COUNT}")
 
         if state['error_count'] >= PROXY_MAX_ERROR_COUNT:
-                state['banned_until'] = time.time() + PROXY_COOLDOWN_TIME
-                log(f"Прокси {proxy_url} отправлен на кулдаун...", level="warning")
-                # Вызываем функцию уведомления о кулдауне, передавая ей bot через self
-                asyncio.create_task(notify_admin_about_proxy_cooldown(self.bot, proxy_url, state['error_count'], state['banned_until']))
-                
-                # Проверяем, остались ли активные прокси
-                if all(self.proxy_states.get(p['proxy_url'], {}).get('banned_until', 0) > time.time() or
-                       p.get('expires_at', float('inf')) <= time.time() or
-                       not self.proxy_states.get(p['proxy_url'], {}).get('is_active', True)
-                       for p in self.proxies):
-                    log("ВНИМАНИЕ: Все прокси в пуле недоступны/забанены/истекли!", level="critical")
-                    asyncio.create_task(notify_admin_all_proxies_down(self.bot, list(self.proxies)))
+            state['banned_until'] = time.time() + PROXY_COOLDOWN_TIME
+            log(f"[PROXY] Прокси {proxy_url} отправлен на кулдаун на {PROXY_COOLDOWN_TIME}с", level="warning")
+            
+            # Уведомляем админа
+            asyncio.create_task(
+                notify_admin_about_proxy_cooldown(
+                    self.bot, proxy_url, state['error_count'], state['banned_until']
+                )
+            )
 
-        # Обновляем статус в БД
-        asyncio.create_task(db_proxy.update_proxy_status(
-            proxy_url, state['error_count'], state['banned_until'], state['last_used_at']
-        ))
+            # Проверяем, остались ли живые прокси
+            all_down = all(
+                self.proxy_states.get(p.get("proxy_url", ""), {}).get("banned_until", 0) > time.time() or
+                p.get("expires_at", float("inf")) <= time.time() or
+                not self.proxy_states.get(p.get("proxy_url", ""), {}).get("is_active", True)
+                for p in self.proxies
+            )
+
+            if all_down and not self.notified_all_down:
+                self.notified_all_down = True
+                log("ВНИМАНИЕ: Все прокси в пуле недоступны!", level="critical")
+
+                proxies_list: list[dict[str, Any]] = list(self.proxies)
+                
+                asyncio.create_task(notify_admin_all_proxies_down(self.bot, proxies_list))
+
+        # Обновляем статус в БД (асинхронно)
+        asyncio.create_task(
+            db_proxy.update_proxy_status(
+                proxy_url,
+                state['error_count'],
+                state['banned_until'],
+                state['last_used_at']
+            )
+        )
+
+proxy_manager = ProxyManager()

@@ -171,6 +171,7 @@ async def init_db_async():
                 region_info TEXT,
                 region_code TEXT,
                 region_name TEXT,
+                supplier TEXT,
                 signs TEXT
             )
         """)
@@ -319,7 +320,6 @@ async def init_db_async():
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_lots_lot_id ON lots(lot_id);")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_lots_name_ru ON lots(name_ru);")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_lots_description_ru ON lots(description_ru);")
-        await conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_announcements_announcement_id ON announcements(announcement_id);")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_announcements_name_ru ON announcements(name_ru);")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_mitwork_lots_announcement_id ON mitwork_lots (announcement_id);")
 
@@ -411,13 +411,17 @@ def delete_user_by_id(user_id):
 def create_filter(user_id: int, name: str) -> int:
     conn = sqlite3.connect("main.db")
     cursor = conn.cursor()
-
     cursor.execute(
         "INSERT INTO filters (user_id, name) VALUES (?, ?)",
         (user_id, name)
     )
     conn.commit()
-    return cursor.lastrowid  # Это filter_id
+    
+    filter_id = cursor.lastrowid
+    if filter_id is None:
+        raise RuntimeError("Не удалось получить ID созданного фильтра")
+    
+    return filter_id
 
 
 async def get_filter_by_id(filter_id: int) -> Optional[Dict[str, Any]]:
@@ -505,36 +509,6 @@ def count_announcements():
 
 ############################
 
-def insert_lots(lots):
-    inserted = 0
-    with sqlite3.connect("main.db") as conn:
-        cursor = conn.cursor()
-        for lot in lots:
-            try:
-                cursor.execute("""
-                    INSERT OR IGNORE INTO lots (
-                        lot_id, lot_number, trd_buy_number_anno, name_ru, description_ru,
-                        customer_name_ru, amount, count, dumping, ref_lot_status_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    lot.get("id"),
-                    lot.get("lot_number"),
-                    lot.get("trd_buy_number_anno"),
-                    lot.get("name_ru"),
-                    lot.get("description_ru"),
-                    lot.get("customer_bin"),
-                    lot.get("amount"),
-                    lot.get("count"),
-                    lot.get("dumping"),
-                    lot.get("ref_lot_status_id")
-                ))
-                inserted += cursor.rowcount
-            except Exception as e:
-                print(f"[ERROR] Ошибка вставки лота {lot.get('id')}: {e}")
-        conn.commit()
-    return inserted
-
-
 async def insert_announcements(announcements: List[Dict], source: str) -> int:
     if not announcements:
         log(f"Нет объявлений для обработки для источника {source}.", level="info")
@@ -607,51 +581,6 @@ def get_recent_announcement_ids(limit, source):
         """, (source, limit,))
         rows = cursor.fetchall()
     return set(row[0] for row in rows if row[0] is not None)
-
-
-
-def delete_oldest_lots(count):
-    conn = sqlite3.connect("main.db")
-    cursor = conn.cursor()
-
-    # Получаем id старейших записей из lots
-    cursor.execute("""
-        SELECT id FROM lots
-        ORDER BY id ASC
-        LIMIT ?
-    """, (count,))
-    ids_to_delete = [row[0] for row in cursor.fetchall()]
-
-    deleted_count = 0
-    if ids_to_delete:
-        placeholders = ','.join('?' for _ in ids_to_delete)
-
-        # Удаляем из lots
-        cursor.execute(f"""
-            DELETE FROM lots
-            WHERE id IN ({placeholders})
-        """, ids_to_delete)
-        deleted_count = cursor.rowcount
-
-        # Удаляем связанные записи
-        cursor.execute(f"""
-            DELETE FROM shown_lots
-            WHERE lot_id IN ({placeholders})
-        """, ids_to_delete)
-
-        cursor.execute(f"""
-            DELETE FROM favorites
-            WHERE match_type = 'lot' AND match_id IN ({placeholders})
-        """, ids_to_delete)
-
-        cursor.execute(f"""
-            DELETE FROM tender_details
-            WHERE tender_id IN ({placeholders}) AND tender_type = 'lot'
-        """, ids_to_delete)
-
-    conn.commit()
-    conn.close()
-    return deleted_count
 
 def get_current_announcement_count_from_db(source: str) -> int:
     with sqlite3.connect("main.db") as conn:
@@ -1214,7 +1143,7 @@ async def get_user_favorites(user_id: int) -> List[Dict]:
 async def save_tender_enrichment(items: list[dict], tender_type: str):
     if not items:
         return
-        
+    
     if tender_type not in ("lot", "announcement"):
         raise ValueError(f"Некорректный тип tender_type: {tender_type}")
     
@@ -1223,28 +1152,31 @@ async def save_tender_enrichment(items: list[dict], tender_type: str):
             async with db.cursor() as cursor:
                 for item in items:
                     await cursor.execute("""
-                        INSERT INTO tender_details (tender_id, tender_type, region_code, region_name, region_info, signs)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        INSERT INTO tender_details (
+                            tender_id, tender_type, 
+                            region_code, region_name, region_info, 
+                            signs, supplier
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(tender_id) DO UPDATE SET
                             region_code = excluded.region_code,
                             region_name = excluded.region_name,
                             region_info = excluded.region_info,
                             tender_type = excluded.tender_type,
-                            signs = excluded.signs
+                            signs = excluded.signs,
+                            supplier = excluded.supplier
                     """, (
                         item["id"],
                         tender_type,
                         item.get("region_code", ""),
                         item.get("region_name", ""),
                         item.get("region_info", ""),
-                        item.get("signs", "")
+                        item.get("signs", ""),
+                        item.get("supplier", "")
                     ))
-            
-            # Асинхронный коммит
-            await db.commit()
+                await db.commit()
         
-        log(f"[DB] Успешно записано {len(items)} записей в tender_details.")
-        
+        log(f"[DB] Успешно записано {len(items)} записей в tender_details (включая supplier).")
+    
     except Exception as e:
         log(f"[DB] Критическая ошибка при записи в tender_details: {e}", level="error")
 

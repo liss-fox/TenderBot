@@ -67,42 +67,63 @@ async def check_announcement_exists(conn: aiosqlite.Connection, announcement_id:
     return exists is not None
 
 @with_db_connection
-async def insert_mitwork_lot(conn: aiosqlite.Connection, lot_data: Dict) -> bool:
-    if not lot_data or not lot_data.get('lot_id'): # ИЗМЕНЕНО: Теперь ожидаем 'lot_id'
-        log("No valid lot data or lot_id provided for insertion into mitwork_lots.", level="warning")
-        return False
+async def insert_mitwork_lots_batch(conn: aiosqlite.Connection, lots: List[Dict]) -> int:
+    """
+    Вставляет все лоты одним запросом.
+    Пропускает дубли по lot_id.
+    Возвращает количество реально вставленных записей.
+    """
+    if not lots:
+        return 0
 
-    lot_id = lot_data.get('lot_id') # ИЗМЕНЕНО: Используем 'lot_id'
+    # Фильтруем только валидные лоты
+    valid_lots = []
+    lot_ids = set()
+
+    for lot in lots:
+        lot_id = lot.get('lot_id')
+        if not lot_id:
+            continue
+        if lot_id in lot_ids:
+            continue  # дубли внутри батча
+        lot_ids.add(lot_id)
+
+        # Проверяем существование в БД
+        if await check_mitwork_lot_exists(lot_id):
+            continue
+
+        valid_lots.append((
+            lot_id,
+            lot.get('announcement_id'),
+            lot.get('link', ''),
+            lot.get('lot_number', ''),
+            lot.get('name_ru', ''),
+            lot.get('sum', 0.0),
+            lot.get('region_name', ''),
+            lot.get('region_code', '')
+        ))
+
+    if not valid_lots:
+        log("Все лоты уже есть в БД или невалидные.", level="info")
+        return 0
 
     try:
-        # Убедитесь, что check_mitwork_lot_exists также использует 'lot_id'
-        if await check_mitwork_lot_exists(lot_id):
-            log(f"Mitwork lot {lot_id} already exists, skipping insertion.", level="debug")
-            return True
-            
-        await conn.execute(
-            """
+        await conn.executemany("""
             INSERT INTO mitwork_lots (
                 lot_id, announcement_id, lot_link, lot_number,
                 name_ru, lot_sum, region_name, region_code
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                lot_id,                           # lot_id
-                lot_data.get('announcement_id'),  # announcement_id
-                lot_data.get('link'),             # lot_link
-                lot_data.get('lot_number'),       # lot_number
-                lot_data.get('name_ru'),          # name_ru (наименование лота, берется из lot_data.get('name_ru'))
-                lot_data.get('sum'),              # lot_sum
-                lot_data.get('region_name'),      # region_name
-                lot_data.get('region_code')       # region_code
-            )
-        )
+        """, valid_lots)
         await conn.commit()
-        return True
+        
+        inserted = len(valid_lots)
+        log(f"Батч-вставка: {inserted} новых лотов добавлено.", level="info")
+        return inserted
+
     except Exception as e:
-        log(f"Error inserting Mitwork lot {lot_id}: {e}", level="error")
-        return False
+        log(f"Ошибка батч-вставки лотов: {e}", level="error")
+        await conn.rollback()
+        return 0
 
 @with_db_connection
 async def get_mitwork_lots_by_announcement_id(conn: aiosqlite.Connection, announcement_id: str) -> List[Dict]:
@@ -165,13 +186,6 @@ async def get_all_mitwork_announcements(conn: aiosqlite.Connection) -> List[Dict
     except Exception as e:
         log(f"[ERROR] Ошибка при получении всех объявлений Mitwork.kz: {e}", level="error")
     return announcements
-
-async def get_mitwork_lots_by_announcement_id(announcement_id: str) -> List[Dict]:
-    async with aiosqlite.connect('main.db') as db:
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute("SELECT * FROM mitwork_lots WHERE announcement_id = ?", (announcement_id,))
-        rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
     
 async def get_mitwork_announcement_by_id(announcement_id: str) -> Optional[Dict]:
     async with aiosqlite.connect('main.db') as db:

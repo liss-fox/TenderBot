@@ -8,7 +8,7 @@ import re
 import os
 import time
 
-from proxy_manager import ProxyManager
+from proxy_manager import proxy_manager
 
 from logger import log, parsing_log
 from config import (
@@ -89,11 +89,20 @@ async def fetch_html(session: aiohttp.ClientSession, url: str) -> Optional[str]:
 
 async def parse_mitwork_announcements_list_page(session: aiohttp.ClientSession, page_num: int) -> List[Dict]:
     url = f"{MITWORK_BASE_BUYS_URL}?page={page_num}"
-    html_content = await fetch_html(session, url)
-    if not html_content:
+    proxy = await proxy_manager.get_proxy()
+    
+    try:
+        async with session.get(url, proxy=proxy, headers=HEADERS, timeout=15) as resp:
+            resp.raise_for_status()
+            html = await resp.text()
+            await proxy_manager.mark_proxy_success(proxy)
+    except Exception as e:
+        log(f"Ошибка загрузки списка объявлений (стр. {page_num}): {e}", level="warning")
+        if proxy:
+            await proxy_manager.mark_proxy_failed(proxy)
         return []
 
-    soup = BeautifulSoup(html_content, 'html.parser')
+    soup = BeautifulSoup(html, 'html.parser')
     announcements_data = []
 
     grid_view_table = soup.find('table', class_='table table-striped table-bordered')
@@ -201,57 +210,65 @@ async def parse_mitwork_lot_details(session: aiohttp.ClientSession, lot_url: str
 
 # --- Функции оркестрации сбора лотов по объявлению ---
 
-async def _process_single_announcement_for_lots(session: aiohttp.ClientSession, ann: Dict, semaphore: asyncio.Semaphore) -> List[Dict]:
+async def _process_single_announcement_for_lots(session: aiohttp.ClientSession, announcement: Dict, semaphore: asyncio.Semaphore) -> List[Dict]:
     """
     Обрабатывает одно объявление: получает его страницу и парсит базовые данные лотов.
     Использует семафор для ограничения одновременных запросов к Mitwork.kz.
     """
     all_lots_from_announcement = [] 
 
-    announcement_id = ann.get("id")
-    announcement_link = ann.get("link")
+    ann_id = announcement["id"]
+    ann_link = announcement.get("link")
 
-    if not announcement_link:
-        log(f"Пропущено объявление ID {announcement_id}: нет ссылки на детальную страницу.", level="warning")
+    if not ann_link:
         return []
     
     async with semaphore:
-        log(f"Парсинг базовых данных лотов для объявления ID {announcement_id} по ссылке: {announcement_link}")
-        
-        html_content = await fetch_html(session, announcement_link)
-        if not html_content:
-            log(f"Не удалось получить HTML для детальной страницы объявления {announcement_id}.", level="warning")
+        proxy = await proxy_manager.get_proxy()
+        try:
+            async with session.get(ann_link, proxy=proxy, headers=HEADERS, timeout=20) as resp:
+                if resp.status != 200:
+                    log(f"Статус {resp.status} для объявления {ann_id}", level="warning")
+                    if proxy:
+                        await proxy_manager.mark_proxy_failed(proxy)
+                    return []
+                html = await resp.text()
+                if proxy:
+                    await proxy_manager.mark_proxy_success(proxy)
+        except Exception as e:
+            log(f"Ошибка загрузки объявления {ann_id}: {e}", level="warning")
+            if proxy:
+                await proxy_manager.mark_proxy_failed(proxy)
             return []
-        
-        log(f"Ожидание {REQUEST_DELAY_SECONDS} секунд после запроса для объявления ID {announcement_id}...", level="debug")
+
         await asyncio.sleep(REQUEST_DELAY_SECONDS)
 
-    soup = BeautifulSoup(html_content, 'html.parser')
+    soup = BeautifulSoup(html, 'html.parser')
     
     lots_header = soup.find('h3', string=re.compile(r"Лоты в объявлении", re.IGNORECASE))
     if not lots_header:
-        log(f"Заголовок 'Лоты в объявлении' не найден на странице {announcement_link}. Пропускаю лоты для этого объявления.", level="warning")
+        log(f"Заголовок 'Лоты в объявлении' не найден на странице {ann_link}. Пропускаю лоты для этого объявления.", level="warning")
         return []
     
     lots_table_container = soup.find('div', id='w3', class_='grid-view') 
     if not lots_table_container:
-        log(f"Контейнер div#w3 для лотов не найден на странице {announcement_link}. Пропускаю лоты для этого объявления.", level="warning")
+        log(f"Контейнер div#w3 для лотов не найден на странице {ann_link}. Пропускаю лоты для этого объявления.", level="warning")
         return []
 
     inner_table = lots_table_container.find('table', class_='table table-striped table-bordered')
     if not inner_table:
-        log(f"Внутренняя таблица лотов не найдена в контейнере #w3 на странице {announcement_link}. Пропускаю лоты для этого объявления.", level="warning")
+        log(f"Внутренняя таблица лотов не найдена в контейнере #w3 на странице {ann_link}. Пропускаю лоты для этого объявления.", level="warning")
         return []
 
     tbody = inner_table.find('tbody')
     if not tbody:
-        log(f"tbody не найден в таблице лотов объявления на странице {announcement_link}.", level="warning")
+        log(f"tbody не найден в таблице лотов объявления на странице {ann_link}.", level="warning")
         return []
     
     lot_rows = tbody.find_all('tr', recursive=False)
-    log(f"Найдено {len(lot_rows)} строк лотов для объявления {announcement_id} на странице {announcement_link}", level="info")
+    log(f"Найдено {len(lot_rows)} строк лотов для объявления {ann_id} на странице {ann_link}", level="info")
     if not lot_rows:
-        log(f"Не найдено строк лотов в таблице для объявления {announcement_id} на странице {announcement_link}.", level="info")
+        log(f"Не найдено строк лотов в таблице для объявления {ann_id} на странице {ann_link}.", level="info")
         return []
 
     REQUIRED_LOT_HEADERS = {
@@ -381,89 +398,27 @@ async def collect_mitwork_announcements(num_pages_to_parse: int) -> List[Dict]:
     log(f"Завершён сбор объявлений Mitwork. Всего собрано {len(all_collected_announcements)} объявлений.")
     return all_collected_announcements
 
-async def collect_mitwork_lots(session: aiohttp.ClientSession, new_announcements: List[Dict]) -> List[Dict]:
-    """
-    Собирает базовую информацию о лотах из таблиц на детальных страницах объявлений Mitwork.kz.
-    Использует параллельные запросы (asyncio.gather), с ограничением одновременных запросов через семафор.
-    """
-    all_collected_lots = []
-    log(f"Начинаю сбор базовой информации о лотах для {len(new_announcements)} новых объявлений Mitwork.")
 
+async def collect_mitwork_lots(session: aiohttp.ClientSession, new_announcements: List[Dict]) -> List[Dict]:
+    if not new_announcements:
+        return []
+
+    log(f"Сбор лотов для {len(new_announcements)} новых объявлений Mitwork...")
     semaphore = asyncio.Semaphore(CONCURRENT_ANNOUNCEMENT_FETCHES)
 
-    tasks = []
-    for ann in new_announcements:
-        tasks.append(
-            asyncio.create_task(
-                _process_single_announcement_for_lots(session, ann, semaphore)
-            )
-        )
+    tasks = [
+        asyncio.create_task(_process_single_announcement_for_lots(session, ann, semaphore))
+        for ann in new_announcements
+    ]
 
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
+    all_lots = []
     for res in results:
         if isinstance(res, Exception):
-            log(f"Ошибка при обработке объявления: {res}", level="error")
+            log(f"Ошибка при сборе лотов: {res}", level="error")
         else:
-            all_collected_lots.extend(res)
+            all_lots.extend(res)
 
-    log(f"Завершён сбор базовой информации о лотах Mitwork. Всего собрано {len(all_collected_lots)} лотов.")
-    return all_collected_lots
-
-
-# --- Основной блок для тестирования ---
-'''
-if __name__ == "__main__":
-    async def main_test_collect_mitwork_lots():
-        test_new_announcements = [
-            {
-                "id": 165013,
-                "link": "https://eep.mitwork.kz/ru/publics/buy/165013",
-                "number_of_lots": 46,
-                "source": "mitwork"
-            },
-            {
-                "id": 165010,
-                "link": "https://eep.mitwork.kz/ru/publics/buy/165010",
-                "number_of_lots": 1,
-                "source": "mitwork"
-            },
-            {
-                "id": 164995,
-                "link": "https://eep.mitwork.kz/ru/publics/buy/164995",
-                "number_of_lots": 1,
-                "source": "mitwork"
-            },
-            {
-                "id": 164993,
-                "link": "https://eep.mitwork.kz/ru/publics/buy/164993",
-                "number_of_lots": 1,
-                "source": "mitwork"
-            },
-            {
-                "id": 164992,
-                "link": "https://eep.mitwork.kz/ru/publics/buy/164992",
-                "number_of_lots": 1,
-                "source": "mitwork"
-            }
-        ]
-        
-        log(f"Тестирование collect_mitwork_lots (параллельный сбор объявлений с контролем через семафор, лимит {CONCURRENT_ANNOUNCEMENT_FETCHES} одновременных запросов, и задержкой {REQUEST_DELAY_SECONDS} сек. после каждого запроса).")
-        
-        start_time = time.time()
-        async with aiohttp.ClientSession() as session:
-            collected_lots = await collect_mitwork_lots(session, test_new_announcements)
-        end_time = time.time()
-        
-        elapsed_time = end_time - start_time
-        log(f"Сбор лотов завершен за: {elapsed_time:.2f} секунд.")
-
-        log(f"Всего собрано лотов: {len(collected_lots)}")
-
-        log("\nПримеры первых 3 собранных лотов (включая детали):")
-        for i, lot in enumerate(collected_lots[:3]):
-            log(f"Лот {i+1}: {json.dumps(lot, ensure_ascii=False, indent=2)}")
-
-    log("Запуск mitwork_parser.py как основного скрипта для тестирования collect_mitwork_lots (параллельный сбор объявлений).")
-    asyncio.run(main_test_collect_mitwork_lots())
-'''
+    log(f"Собрано {len(all_lots)} лотов.")
+    return all_lots
