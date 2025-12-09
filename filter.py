@@ -2,6 +2,7 @@ import asyncio, os, json
 from datetime import datetime
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from typing import List, Dict, Any, Optional
+from collections import defaultdict
 from db import (
     get_all_filter_keywords_with_filter_ids, 
     get_filter_by_id, 
@@ -97,42 +98,6 @@ def filter_by_regions(filtered_lots: list[tuple[dict, int, str]]) -> list[tuple[
                 break
 
     return result
-
-
-async def filter_new_lots(new_lots: list, bot):
-    parsing_log(f"[FILTER] Начинаем фильтрацию {len(new_lots)} новых лотов.")
-
-    filtered_by_keywords = filter_by_keywords(new_lots)
-    parsing_log(f"[FILTER] После фильтрации по ключевым словам осталось {len(filtered_by_keywords)} записей.")
-
-    filtered_by_region = filter_by_regions(filtered_by_keywords)
-    parsing_log(f"[FILTER] После фильтрации по регионам осталось {len(filtered_by_region)} записей.")
-
-    items_to_save_in_batch = []
-
-    for ann, filter_id, keyword in filtered_by_region:
-        filter_data = await get_filter_by_id(filter_id) 
-        user_id_from_filter = await get_user_id_by_filter_id(filter_id) # Используем асинхронную версию
-        
-        if not (filter_data and user_id_from_filter):
-            parsing_log(f"WARNING: Пропущены объявление {ann.get('id')} из-за отсутствия данных фильтра или пользователя.", level="warning")
-            continue
-
-        # Отправляем объявление пользователю
-        # Здесь используем user_id_from_filter, полученный из БД
-        await send_announcement_to_user(bot, user_id_from_filter, ann, filter_data)
-        
-        # Добавляем объявление в список для пакетного сохранения
-        items_to_save_in_batch.append((
-            {"type": "announcement", "announcement_id": ann["id"]}, # item_data для пакетной функции
-            filter_id, 
-            keyword
-        ))
-    
-    # Вызываем новую функцию для пакетного сохранения всех показанных элементов ОДИН РАЗ после цикла
-    await save_filtered_items_to_shown_tables_batch_optimized(items_to_save_in_batch)
-
-    parsing_log("[FILTER] Фильтрация объявлений завершена.")
 
 #####################################################
 
@@ -298,36 +263,43 @@ async def send_announcement_to_user(bot, user_id, announcement, filter_data):
         )
 
     elif source == "mitwork":
-        # Используем announcement_id_for_callbacks, так как предполагаем, что это внешний Mitwork ID
         link = f"https://eep.mitwork.kz/ru/publics/buy/{announcement_id_for_callbacks}"
         spec_callback_data = f"get_spec_mitwork:{announcement_id_for_callbacks}"
         favorite_callback_data = f"add_favorite:announcement:{announcement_id_for_callbacks}"
 
         msg_text += f"🆔 *ID объявления:* `{announcement_id_for_callbacks}`\n"
         
-        # Получаем лоты по внешнему ID объявления Mitwork
-        mitwork_lots = await get_mitwork_lots_by_announcement_id(announcement_id_for_callbacks)
+        context_lots = announcement.get("_context_lots", {})
+        matched_lots = context_lots.get("matched", [])
+        all_lots = context_lots.get("all", [])
         
-        if mitwork_lots:
-            msg_text += "\n---\n*Детали лотов:*\n"
+        display_lots = matched_lots if matched_lots else all_lots
+        
+        if display_lots:
+            msg_text += "\n---\n*Детали подходящих лотов:*\n"
             
-            # Определяем, сколько лотов будем показывать
             display_limit = 3
-            lots_to_display = mitwork_lots[:display_limit]
+            lots_to_display = display_lots[:display_limit]
             
             for i, lot in enumerate(lots_to_display):
                 msg_text += (
-                f"\n✨ **Лот {i+1}**\n"
+                f"\n✨ **Лот**\n"
                 f"  📄 **Предмет:** {lot.get('name_ru', '—')}\n"
                 f"  💰 **Сумма:** `{lot.get('lot_sum', '—')} ₸`\n"
                 f"  🌍 **Регион:** {lot.get('region_name', '—')}\n"
             )
             
-            # Если лотов больше, чем лимит, добавляем сообщение о просмотре остальных на сайте
-            if len(mitwork_lots) > display_limit:
-                msg_text += f"_...и еще {len(mitwork_lots) - display_limit} лот(-а/-ов). Полный список на сайте._\n"
+            remaining_matched = len(display_lots) - display_limit
+            total_in_announcement = len(all_lots) if all_lots else len(display_lots)
+            
+            if remaining_matched > 0:
+                 msg_text += f"\n_...и еще {remaining_matched} подходящих._\n"
+            
+            if total_in_announcement > len(display_lots):
+                 msg_text += f"_Всего лотов в объявлении: {total_in_announcement}. Полный список на сайте._\n"
         else:
-            msg_text += "\n---\n_Лоты для этого объявления не найдены._\n"
+            msg_text += "\n---\n_Лоты не указаны (см. на сайте)._\n"
+
 
     else:
         parsing_log(f"WARNING: Неизвестный источник объявления: {source} для ID {announcement_id_for_callbacks}", level="warning")
@@ -443,103 +415,106 @@ async def filter_new_announcements_goszakup(new_announcements: List[Dict], bot):
 
 
 
-async def filter_new_items_mitwork(new_announcements: List[Dict], new_lots: List[Dict], bot):
-    if not new_announcements and not new_lots:
-        parsing_log("[MITWORK_FILTER] Нет новых объявлений или лотов Mitwork для фильтрации.")
+async def filter_new_items_mitwork(new_announcements: List[Dict], new_lots: List[Dict], bot) -> None:
+    """
+    Фильтрует новые лоты Mitwork и сразу отправляет подходящим пользователям.
+    Никаких shown-таблиц — защита от дублей происходит на этапе _find_new_announcements + сохранения в БД.
+    """
+    if not new_announcements or not new_lots:
+        parsing_log("[MITWORK_FILTER] Нет новых объявлений или лотов для фильтрации.")
         return
 
-    parsing_log(f"[MITWORK_FILTER] Начинаем фильтрацию новых объявлений и лотов Mitwork. "
-        f"Объявлений: {len(new_announcements)}, Лотов: {len(new_lots)}.")
-    
-    announcements_map = {ann.get("id"): ann for ann in new_announcements}
+    parsing_log(f"[MITWORK_FILTER] Старт фильтрации: {len(new_announcements)} объявлений, {len(new_lots)} лотов.")
 
-    # 1. Получаем общую карту ключевых слов и отправляем уведомления
-    active_and_limited_keyword_map = await get_active_filtered_keywords_map(bot)
-    if not active_and_limited_keyword_map:
-        parsing_log("[MITWORK_FILTER] Нет активных ключевых слов для фильтрации. Пропускаем Mitwork.", level="info")
-        return
+    announcements_map = {ann["id"]: ann for ann in new_announcements}
 
-    # 2. Преобразуем лоты Mitwork в унифицированный формат item_for_filter
-    items_for_keyword_filter: List[Dict] = []
+    lots_by_ann_id = defaultdict(list)
     for lot in new_lots:
-        announcement_id = lot.get("announcement_id")
-        parent_announcement = announcements_map.get(announcement_id)
+        lots_by_ann_id[lot.get("announcement_id")].append(lot)
 
-        if not parent_announcement:
-            parsing_log(f"WARNING: Лот {lot.get('lot_id')} не имеет соответствующего родительского объявления. Пропускаем.", level="warning")
+    # Карта активных ключевых слов (общая для всех источников)
+    keyword_map = await get_active_filtered_keywords_map(bot)
+    if not keyword_map:
+        parsing_log("[MITWORK_FILTER] Нет активных фильтров у пользователей — пропускаем Mitwork.")
+        return
+
+    # Преобразуем лоты в унифицированный формат для фильтрации
+    items_for_filter: List[Dict] = []
+    for lot in new_lots:
+        ann_id = lot.get("announcement_id")
+        announcement = announcements_map.get(ann_id)
+
+        if not announcement:
+            parsing_log(f"WARNING: Лот {lot.get('lot_id')} без родительского объявления — пропускаем.", level="warning")
             continue
 
-        search_text_mitwork = (
-            parent_announcement.get("name_ru", "") + " " + lot.get("name_ru", "")
-        ).lower()
+        search_text = (announcement.get("name_ru", "") + " " + lot.get("name_ru", "")).lower()
 
-        item_for_keyword_filter = {
+        items_for_filter.append({
             "source": "mitwork",
             "type": "lot",
             "original_data": {
-                "announcement": parent_announcement,
+                "announcement": announcement,
                 "lot": lot
             },
-            "search_text": search_text_mitwork,
+            "search_text": search_text,
             "region_code": lot.get("region_code", ""),
-            "item_id_for_shown_table": lot.get("lot_id"),
-        }
-        items_for_keyword_filter.append(item_for_keyword_filter)
+            "item_id_for_shown_table": lot.get("lot_id"),  # просто для логов, больше не используется
+        })
 
-    # 3. Фильтруем по ключевым словам, используя унифицированную функцию
-    filtered_by_keywords = await filter_items_by_keywords(items_for_keyword_filter, active_and_limited_keyword_map)
-    parsing_log(f"[MITWORK_FILTER] После фильтрации по ключевым словам осталось {len(filtered_by_keywords)} записей.")
+    # Последовательная цепочка унифицированных фильтров
+    filtered = await filter_items_by_keywords(items_for_filter, keyword_map)
+    parsing_log(f"[MITWORK_FILTER] После ключевых слов: {len(filtered)}")
 
-    # 4. Фильтруем по регионам, используя унифицированную функцию
-    filtered_by_region = await filter_items_by_regions(filtered_by_keywords)
-    parsing_log(f"[MITWORK_FILTER] После фильтрации по регионам осталось {len(filtered_by_region)} записей.")
-    
-    # 5. Фильтруем по цене, используя унифицированную функцию
-    filtered_by_price = await filter_items_by_price(filtered_by_region)
-    parsing_log(f"[MITWORK_FILTER] После фильтрации по цене осталось {len(filtered_by_price)} записей.")
-    
-    items_to_save_in_batch = []
-    
-    # 6. Отправляем отфильтрованные элементы и готовим для сохранения в shown_announcements
-    for item in filtered_by_price:
-        original_ann = item["original_data"]["announcement"]
-        original_lot = item["original_data"]["lot"]
+    filtered = await filter_items_by_regions(filtered)
+    parsing_log(f"[MITWORK_FILTER] После регионов: {len(filtered)}")
+
+    filtered = await filter_items_by_price(filtered)
+    parsing_log(f"[MITWORK_FILTER] После цены: {len(filtered)}")
+
+    grouped_sends = defaultdict(list)
+
+    for item in filtered:
         filter_id = item["filter_id"]
-        keyword = item["keyword"]
-        item_id_for_shown_table = item["item_id_for_shown_table"] # Это ID лота Mitwork
-
-        filter_data = await get_filter_by_id(filter_id) 
-        user_id_from_filter = await get_user_id_by_filter_id(filter_id)
+        ann = item["original_data"]["announcement"]
+        lot = item["original_data"]["lot"]
         
-        if not (filter_data and user_id_from_filter):
-            parsing_log(f"WARNING: Пропущен Mitwork-элемент {item_id_for_shown_table} из-за отсутствия данных фильтра или пользователя.", level="warning")
+        user_id = await get_user_id_by_filter_id(filter_id)
+        if not user_id:
+            continue
+            
+        key = (user_id, filter_id, ann["id"])
+        grouped_sends[key].append(lot)
+
+    parsing_log(f"[MITWORK_FILTER] Сгруппировано для отправки: {len(grouped_sends)} сообщений.")
+
+
+    sent_count = 0
+    for (user_id, filter_id, ann_id), matched_lots in grouped_sends.items():
+        announcement = announcements_map.get(ann_id)
+        all_lots_for_this_ann = lots_by_ann_id.get(ann_id, [])
+        
+        if announcement is None:
+            parsing_log(f"WARNING: Объявление с ID {ann_id} не найдено для отправки.", level="warning")
             continue
 
-        await send_announcement_to_user(bot, user_id_from_filter, original_ann, filter_data)
-        
-        if item["type"] == "lot":
-            items_to_save_in_batch.append((
-                {"type": "lot", "lot_id": item_id_for_shown_table},
-                filter_id, 
-                keyword
-            ))
-        elif item["type"] == "announcement":
-            items_to_save_in_batch.append((
-                {"type": "announcement", "announcement_id": item_id_for_shown_table},
-                filter_id, 
-                keyword
-            ))
-        else:
-            parsing_log(f"WARNING: Неизвестный тип элемента '{item['type']}' для сохранения в показанные. Пропускаем.", level="warning")
+        filter_data = await get_filter_by_id(filter_id)
+        if not filter_data:
             continue
-    
-    if items_to_save_in_batch:
-        inserted_count = await save_filtered_items_to_shown_tables_batch_optimized(items_to_save_in_batch)
-        parsing_log(f"[MITWORK_FILTER] Сохранено {inserted_count} Mitwork-элементов (лотов) в таблицы показанных.")
-    else:
-        parsing_log("[MITWORK_FILTER] Нет Mitwork-элементов (лотов) для сохранения в таблицы показанных.")
 
-    parsing_log("[MITWORK_FILTER] Фильтрация Mitwork завершена.")
+        ann_with_context = announcement.copy()
+        ann_with_context["_context_lots"] = {
+            "matched": matched_lots, 
+            "all": all_lots_for_this_ann 
+        }
+
+        try:
+            await send_announcement_to_user(bot, user_id, ann_with_context, filter_data)
+            sent_count += 1
+        except Exception as e:
+            parsing_log(f"Ошибка отправки пользователю {user_id}: {e}", level="error")
+
+    parsing_log(f"[MITWORK_FILTER] Успешно отправлено {sent_count} сообщений. Готово!")
 
 
 #####################################################

@@ -7,7 +7,7 @@ from config import BASE_URL_SITE, SEM_LIMIT, MAX_RETRIES, RETRY_DELAY, ENABLE_EN
 from db import save_tender_enrichment
 from regions_dict import REGION_CODES
 from bs4 import BeautifulSoup
-from filter import filter_new_lots, filter_new_announcements_goszakup
+from filter import filter_new_announcements_goszakup
 from logger import log
 import tempfile
 

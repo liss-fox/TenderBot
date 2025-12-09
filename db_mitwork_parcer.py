@@ -70,60 +70,59 @@ async def check_announcement_exists(conn: aiosqlite.Connection, announcement_id:
 async def insert_mitwork_lots_batch(conn: aiosqlite.Connection, lots: List[Dict]) -> int:
     """
     Вставляет все лоты одним запросом.
-    Пропускает дубли по lot_id.
-    Возвращает количество реально вставленных записей.
+    Использует INSERT OR IGNORE для пропуска дублей на уровне БД.
     """
     if not lots:
         return 0
 
-    # Фильтруем только валидные лоты
-    valid_lots = []
-    lot_ids = set()
-
+    valid_lots_data = []
+    
+    # 1. Подготовка данных (чистая память, без запросов к БД)
     for lot in lots:
         lot_id = lot.get('lot_id')
-        if not lot_id:
-            continue
-        if lot_id in lot_ids:
-            continue  # дубли внутри батча
-        lot_ids.add(lot_id)
-
-        # Проверяем существование в БД
-        if await check_mitwork_lot_exists(lot_id):
+        ann_id = lot.get('announcement_id')
+        
+        if not lot_id or not ann_id:
             continue
 
-        valid_lots.append((
+        lot_sum = lot.get('lot_sum') or lot.get('sum', 0.0)
+
+        valid_lots_data.append((
             lot_id,
-            lot.get('announcement_id'),
+            ann_id,
             lot.get('link', ''),
             lot.get('lot_number', ''),
             lot.get('name_ru', ''),
-            lot.get('sum', 0.0),
+            lot_sum,
             lot.get('region_name', ''),
             lot.get('region_code', '')
         ))
 
-    if not valid_lots:
-        log("Все лоты уже есть в БД или невалидные.", level="info")
+    if not valid_lots_data:
         return 0
 
     try:
         await conn.executemany("""
-            INSERT INTO mitwork_lots (
+            INSERT OR IGNORE INTO mitwork_lots (
                 lot_id, announcement_id, lot_link, lot_number,
                 name_ru, lot_sum, region_name, region_code
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, valid_lots)
+        """, valid_lots_data)
+        
         await conn.commit()
         
-        inserted = len(valid_lots)
-        log(f"Батч-вставка: {inserted} новых лотов добавлено.", level="info")
-        return inserted
+        inserted_count = conn.total_changes
+
+        log(f"Обработан батч лотов: {len(valid_lots_data)} шт. (включая пропуски дублей).", level="info")
+        
+        return len(valid_lots_data)
 
     except Exception as e:
         log(f"Ошибка батч-вставки лотов: {e}", level="error")
         await conn.rollback()
         return 0
+    
+
 
 @with_db_connection
 async def get_mitwork_lots_by_announcement_id(conn: aiosqlite.Connection, announcement_id: str) -> List[Dict]:

@@ -1,8 +1,8 @@
 import aiohttp
 import asyncio
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 import json
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 from datetime import datetime
 import re
 import os
@@ -208,78 +208,115 @@ async def parse_mitwork_lot_details(session: aiohttp.ClientSession, lot_url: str
     log(f"Извлеченные детали лота из {lot_url}: {details}", level="debug")
     return details
 
+
+
+
 # --- Функции оркестрации сбора лотов по объявлению ---
 
-async def _process_single_announcement_for_lots(session: aiohttp.ClientSession, announcement: Dict, semaphore: asyncio.Semaphore) -> List[Dict]:
-    """
-    Обрабатывает одно объявление: получает его страницу и парсит базовые данные лотов.
-    Использует семафор для ограничения одновременных запросов к Mitwork.kz.
-    """
-    all_lots_from_announcement = [] 
+REQUIRED_LOT_HEADERS = {
+    "Номер": "lot_number",
+    "Наименование": "name_ru",
+    "Количество": "quantity",
+    "Общая сумма, без НДС": "sum",
+}
 
-    ann_id = announcement["id"]
-    ann_link = announcement.get("link")
 
-    if not ann_link:
-        return []
-    
-    async with semaphore:
-        proxy = await proxy_manager.get_proxy()
-        try:
-            async with session.get(ann_link, proxy=proxy, headers=HEADERS, timeout=20) as resp:
-                if resp.status != 200:
-                    log(f"Статус {resp.status} для объявления {ann_id}", level="warning")
-                    if proxy:
-                        await proxy_manager.mark_proxy_failed(proxy)
-                    return []
-                html = await resp.text()
+async def _fetch_mitwork_announcement_page(
+    session: aiohttp.ClientSession,
+    ann_id: int,
+    ann_link: str,
+    semaphore: asyncio.Semaphore,
+    max_retries: int = 3
+) -> Tuple[str, str | None]:
+    """
+    Пытается загрузить страницу объявления до 3 раз.
+    Возвращает (html, proxy) при успехе.
+    При полном провале — возвращает ("", None) → это сигнал: ВЫКИНУТЬ объявление из обработки.
+    """
+    last_proxy = None
+    last_error = None
+
+    for attempt in range(1, max_retries + 1):
+        async with semaphore:
+            proxy = await proxy_manager.get_proxy()
+            last_proxy = proxy
+            success = False
+
+            try:
+                async with session.get(
+                    ann_link,
+                    proxy=proxy,
+                    headers=HEADERS,
+                    timeout=20
+                ) as resp:
+
+                    if resp.status == 200:
+                        html = await resp.text()
+                        if proxy:
+                            await proxy_manager.mark_proxy_success(proxy)
+                        log(f"Успешно загружено объявление {ann_id} с попытки {attempt}", level="debug")
+                        return html, proxy
+
+                    # === НЕ 200 ===
+                    status = resp.status
+                    log(f"Попытка {attempt}/{max_retries} | Объявление {ann_id} | Статус {status}", level="warning")
+
+                    # Баним прокси ТОЛЬКО при явных прокси-ошибках или слишком частых запросах
+                    if status in {407, 429, 503}:  # 407 = proxy auth, 429 = rate limit, 503 = иногда прокси
+                        if proxy:
+                            await proxy_manager.mark_proxy_failed(proxy)
+                    # Для 403, 404, 410, 500, 502, 520 — НЕ баним прокси
+
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                # Сетевые ошибки — почти всегда прокси виноват
+                log(f"Попытка {attempt}/{max_retries} | Объявление {ann_id} | Сетевая ошибка: {e}", level="warning")
                 if proxy:
-                    await proxy_manager.mark_proxy_success(proxy)
-        except Exception as e:
-            log(f"Ошибка загрузки объявления {ann_id}: {e}", level="warning")
-            if proxy:
-                await proxy_manager.mark_proxy_failed(proxy)
-            return []
+                    await proxy_manager.mark_proxy_failed(proxy)
+                last_error = e
 
-        await asyncio.sleep(REQUEST_DELAY_SECONDS)
+            except Exception as e:
+                # Любой другой эксепшен — логируем, но прокси не трогаем
+                log(f"Попытка {attempt}/{max_retries} | Объявление {ann_id} | Неизвестная ошибка: {e}", level="warning")
+                last_error = e
 
-    soup = BeautifulSoup(html, 'html.parser')
-    
-    lots_header = soup.find('h3', string=re.compile(r"Лоты в объявлении", re.IGNORECASE))
-    if not lots_header:
-        log(f"Заголовок 'Лоты в объявлении' не найден на странице {ann_link}. Пропускаю лоты для этого объявления.", level="warning")
-        return []
+            # Задержка перед следующей попыткой (кроме последней)
+            if attempt < max_retries:
+                await asyncio.sleep(2 + attempt * 2 + REQUEST_DELAY_SECONDS)
+
+    # === Все попытки провалились ===
+    log(f"ОТКАЗ: Объявление {ann_id} НЕ загружено после {max_retries} попыток. Исключаем из текущего цикла.", level="error")
+    if last_error:
+        log(f"Последняя ошибка для {ann_id}: {last_error}", level="debug")
+
+    # Возвращаем явный сигнал: НЕТ HTML → дальше это объявление будет выкинуто
+    return "", None
+
+
+
+def _parse_lot_table(soup: BeautifulSoup, ann_id: int, ann_link: str) -> Tag | None:
+    """Находит и возвращает HTML-элемент таблицы лотов."""
+    if not soup.find('h3', string=re.compile(r"Лоты в объявлении", re.IGNORECASE)):
+        log(f"Заголовок 'Лоты в объявлении' не найден на странице {ann_link}. Пропускаю.", level="warning")
+        return None
     
     lots_table_container = soup.find('div', id='w3', class_='grid-view') 
     if not lots_table_container:
-        log(f"Контейнер div#w3 для лотов не найден на странице {ann_link}. Пропускаю лоты для этого объявления.", level="warning")
-        return []
+        log(f"Контейнер div#w3 для лотов не найден на странице {ann_link}. Пропускаю.", level="warning")
+        return None
 
     inner_table = lots_table_container.find('table', class_='table table-striped table-bordered')
     if not inner_table:
-        log(f"Внутренняя таблица лотов не найдена в контейнере #w3 на странице {ann_link}. Пропускаю лоты для этого объявления.", level="warning")
-        return []
+        log(f"Внутренняя таблица лотов не найдена в контейнере #w3 на странице {ann_link}. Пропускаю.", level="warning")
+        return None
+        
+    return inner_table
 
-    tbody = inner_table.find('tbody')
-    if not tbody:
-        log(f"tbody не найден в таблице лотов объявления на странице {ann_link}.", level="warning")
-        return []
-    
-    lot_rows = tbody.find_all('tr', recursive=False)
-    log(f"Найдено {len(lot_rows)} строк лотов для объявления {ann_id} на странице {ann_link}", level="info")
-    if not lot_rows:
-        log(f"Не найдено строк лотов в таблице для объявления {ann_id} на странице {ann_link}.", level="info")
-        return []
 
-    REQUIRED_LOT_HEADERS = {
-        "Номер": "lot_number",
-        "Наименование": "name_ru",
-        "Количество": "quantity",
-        "Общая сумма, без НДС": "sum",
-    }
-
+def _extract_column_indices(inner_table: Tag, ann_id: int) -> Dict[str, int]:
+    """Извлекает индексы колонок на основе их заголовков."""
     column_indices = {}
     header_row = inner_table.find('thead').find('tr')
+    
     if header_row:
         headers = header_row.find_all('th')
         for i, th in enumerate(headers):
@@ -293,73 +330,82 @@ async def _process_single_announcement_for_lots(session: aiohttp.ClientSession, 
     
     missing_headers = [header for header in REQUIRED_LOT_HEADERS.keys() if REQUIRED_LOT_HEADERS[header] not in column_indices]
     if missing_headers:
-        log(f"WARNING: Объявление {announcement_id}: Не найдены все необходимые заголовки колонок лотов на странице {announcement_link}. Пропущенные: {', '.join(missing_headers)}", level="warning")
-
-    lot_detail_tasks = []
-    for row in lot_rows:
-        cols = row.find_all('td', recursive=False)
+        log(f"WARNING: Объявление {ann_id}: Не найдены все необходимые заголовки лотов. Пропущенные: {', '.join(missing_headers)}", level="warning")
         
-        lot_data = {
-            "announcement_id": announcement_id,
-            "lot_id": "",
-            "lot_number": "",
-            "name_ru": "",
-            "link": "",
-            "quantity": 0.0,
-            "sum": 0.0,
-            "source": "mitwork"
-        }
+    return column_indices
 
-        # Логика извлечения lot_number (без изменений, как в исходном файле)
-        lot_number_idx = column_indices.get("lot_number", -1) 
-        if lot_number_idx != -1 and len(cols) > lot_number_idx:
-            lot_data["lot_number"] = cols[lot_number_idx].text.strip()
-        
-        name_ru_idx = column_indices.get("name_ru", -1)
-        if name_ru_idx != -1 and len(cols) > name_ru_idx:
-            lot_link_tag = cols[name_ru_idx].find('a', href=lambda href: href and '/publics/lot/' in href)
-            if lot_link_tag:
-                lot_data["name_ru"] = lot_link_tag.text.strip()
-                lot_data["link"] = f"{lot_link_tag['href'].strip()}"
-            else:
-                lot_data["name_ru"] = cols[name_ru_idx].text.strip()
-                log(f"WARNING: Объявление {announcement_id}: Не найдена ссылка на детальную страницу лота в строке, колонка 'Наименование'. Строка: {row.prettify()[:100]}", level="warning")
 
+def _parse_lot_row_data(row: Tag, ann_id: int, column_indices: Dict[str, int]) -> Dict | None:
+    """Парсит данные одной строки лота."""
+    cols = row.find_all('td', recursive=False)
+    
+    lot_data = {
+        "announcement_id": ann_id,
+        "lot_id": "",
+        "lot_number": "",
+        "name_ru": "",
+        "link": "",
+        "quantity": 0.0,
+        "sum": 0.0,
+        "source": "mitwork"
+    }
+    
+    # 1. lot_number (Номер)
+    lot_number_idx = column_indices.get("lot_number", -1) 
+    if lot_number_idx != -1 and len(cols) > lot_number_idx:
+        lot_data["lot_number"] = cols[lot_number_idx].text.strip()
+
+    # 2. name_ru & link & lot_id (Наименование)
+    name_ru_idx = column_indices.get("name_ru", -1)
+    if name_ru_idx != -1 and len(cols) > name_ru_idx:
+        lot_link_tag = cols[name_ru_idx].find('a', href=lambda href: href and '/publics/lot/' in href)
+        if lot_link_tag:
+            lot_data["name_ru"] = lot_link_tag.text.strip()
+            lot_data["link"] = f"{lot_link_tag['href'].strip()}"
             match = re.search(r'/publics/lot/(\d+)', lot_data["link"])
             if match:
                 lot_data["lot_id"] = match.group(1)
             else:
-                log(f"WARNING: Объявление {announcement_id}: Не удалось извлечь lot_id из ссылки лота: {lot_data['link']}", level="warning")
+                log(f"WARNING: Объявление {ann_id}: Не удалось извлечь lot_id из ссылки лота: {lot_data['link']}", level="warning")
+        else:
+            lot_data["name_ru"] = cols[name_ru_idx].text.strip()
+            log(f"WARNING: Объявление {ann_id}: Не найдена ссылка на детальную страницу лота в 'Наименование'. Строка: {row.prettify()[:100]}", level="warning")
 
-        quantity_idx = column_indices.get("quantity", -1)
-        if quantity_idx != -1 and len(cols) > quantity_idx:
-            try:
-                lot_data["quantity"] = float(cols[quantity_idx].text.strip().replace(',', '.'))
-            except ValueError:
-                log(f"WARNING: Объявление {announcement_id}: Не удалось преобразовать количество '{cols[quantity_idx].text.strip()}' в число для лота.", level="warning")
-                lot_data["quantity"] = 0.0
+    # 3. quantity (Количество)
+    quantity_idx = column_indices.get("quantity", -1)
+    if quantity_idx != -1 and len(cols) > quantity_idx:
+        try:
+            lot_data["quantity"] = float(cols[quantity_idx].text.strip().replace(',', '.'))
+        except ValueError:
+            log(f"WARNING: Объявление {ann_id}: Не удалось преобразовать количество '{cols[quantity_idx].text.strip()}' в число.", level="warning")
+            lot_data["quantity"] = 0.0
 
-        sum_idx = column_indices.get("sum", -1)
-        if sum_idx != -1 and len(cols) > sum_idx:
-            lot_data["sum"] = clean_and_convert_sum(cols[sum_idx].text.strip())
+    # 4. sum (Общая сумма, без НДС)
+    sum_idx = column_indices.get("sum", -1)
+    if sum_idx != -1 and len(cols) > sum_idx:
+        lot_data["sum"] = clean_and_convert_sum(cols[sum_idx].text.strip())
         
-        all_lots_from_announcement.append(lot_data)
+    return lot_data
 
+
+async def _gather_and_enrich_lots(session: aiohttp.ClientSession, all_lots: List[Dict], semaphore: asyncio.Semaphore, ann_id: int) -> None:
+    """Запускает асинхронное обогащение данных лотов и обрабатывает ошибки."""
+    lot_detail_tasks = []
+    
+    for lot_data in all_lots:
         if lot_data["link"]:
             lot_detail_tasks.append(
                 asyncio.create_task(
                     _fetch_and_enrich_lot_details(session, lot_data, semaphore)
                 )
             )
-    
+            
     enriched_results = await asyncio.gather(*lot_detail_tasks, return_exceptions=True)
 
     for res in enriched_results:
         if isinstance(res, Exception):
-            log(f"ERROR: Ошибка при обогащении деталей лота: {res}", level="error")
+            log(f"ERROR: Ошибка при обогащении деталей лота (Объявление {ann_id}): {res}", level="error")
 
-    log(f"DEBUG: Для объявления {announcement_id} собрано {len(all_lots_from_announcement)} лотов после детального парсинга.", level="debug")
-    return all_lots_from_announcement
 
 async def _fetch_and_enrich_lot_details(
     session: aiohttp.ClientSession, 
@@ -374,51 +420,123 @@ async def _fetch_and_enrich_lot_details(
     lot_data.update(detailed_info)
     return lot_data
 
+
+async def _process_single_announcement_for_lots(session: aiohttp.ClientSession, announcement: Dict, semaphore: asyncio.Semaphore) -> List[Dict]:
+    """
+    Обрабатывает одно объявление: получает его страницу, парсит базовые данные лотов 
+    и запускает асинхронное обогащение деталей.
+    """
+    ann_id = announcement["id"]
+    ann_link = announcement.get("link")
+
+    if not ann_link:
+        return []
+    
+    # 1. Загрузка страницы
+    html, _ = await _fetch_mitwork_announcement_page(session, ann_id, ann_link, semaphore)
+    if not html:
+        return []
+        
+    soup = BeautifulSoup(html, 'html.parser')
+    
+    # 2. Нахождение и проверка таблицы лотов
+    inner_table = _parse_lot_table(soup, ann_id, ann_link)
+    if not inner_table:
+        return []
+
+    # 3. Определение индексов колонок
+    column_indices = _extract_column_indices(inner_table, ann_id)
+
+    # 4. Парсинг строк
+    all_lots_from_announcement = []
+    tbody = inner_table.find('tbody')
+    if not tbody:
+        log(f"tbody не найден в таблице лотов объявления {ann_id}.", level="warning")
+        return []
+        
+    lot_rows = tbody.find_all('tr', recursive=False)
+    log(f"Найдено {len(lot_rows)} строк лотов для объявления {ann_id}", level="info")
+
+    for row in lot_rows:
+        lot_data = _parse_lot_row_data(row, ann_id, column_indices)
+        if lot_data:
+            all_lots_from_announcement.append(lot_data)
+
+    if not all_lots_from_announcement:
+        return []
+
+    # 5. Асинхронное обогащение (запуск и сбор результатов)
+    await _gather_and_enrich_lots(session, all_lots_from_announcement, semaphore, ann_id)
+
+    log(f"DEBUG: Для объявления {ann_id} собрано {len(all_lots_from_announcement)} лотов после детального парсинга.", level="debug")
+    return all_lots_from_announcement
+
+
 # --- Высокоуровневые функции сбора данных ---
 
-async def collect_mitwork_announcements(num_pages_to_parse: int) -> List[Dict]:
+
+async def collect_mitwork_announcements(session: aiohttp.ClientSession,num_pages_to_parse: int) -> List[Dict]:
     all_collected_announcements = []
     log(f"Начинаю сбор объявлений Mitwork с {num_pages_to_parse} страниц.")
 
-    async with aiohttp.ClientSession() as session:
-        for page_num in range(1, num_pages_to_parse + 1):
-            log(f"Парсинг страницы {page_num} из {num_pages_to_parse}...")
-            announcements_on_page = await parse_mitwork_announcements_list_page(session, page_num)
-            
-            if not announcements_on_page:
-                log(f"На странице {page_num} не найдено объявлений. Возможно, достигнут конец списка.", level="info")
-                break
+    for page_num in range(1, num_pages_to_parse + 1):
+        log(f"Парсинг страницы {page_num} из {num_pages_to_parse}...")
+        announcements_on_page = await parse_mitwork_announcements_list_page(
+            session=session,
+            page_num=page_num
+        )
 
-            all_collected_announcements.extend(announcements_on_page)
-            log(f"Со страницы {page_num} собрано {len(announcements_on_page)} объявлений. Всего собрано: {len(all_collected_announcements)}")
+        if not announcements_on_page:
+            log(f"На странице {page_num} не найдено объявлений. Достигнут конец списка.", level="info")
+            break
 
-            if page_num < num_pages_to_parse:
-                await asyncio.sleep(REQUEST_DELAY_SECONDS)
+        all_collected_announcements.extend(announcements_on_page)
+        log(f"Со страницы {page_num} собрано {len(announcements_on_page)} объявлений. "
+            f"Всего: {len(all_collected_announcements)}")
 
-    log(f"Завершён сбор объявлений Mitwork. Всего собрано {len(all_collected_announcements)} объявлений.")
+        if page_num < num_pages_to_parse:
+            await asyncio.sleep(REQUEST_DELAY_SECONDS)
+
+    log(f"Завершён сбор объявлений Mitwork. Всего собрано {len(all_collected_announcements)}.")
     return all_collected_announcements
 
 
-async def collect_mitwork_lots(session: aiohttp.ClientSession, new_announcements: List[Dict]) -> List[Dict]:
-    if not new_announcements:
-        return []
+async def collect_mitwork_lots(session: aiohttp.ClientSession,new_announcements: List[Dict]) -> tuple[List[Dict], List[Dict]]:
+    """
+    Возвращает:
+    1. Список объявлений, у которых успешно собраны лоты
+    2. Все собранные лоты
+    """
 
-    log(f"Сбор лотов для {len(new_announcements)} новых объявлений Mitwork...")
+    if not new_announcements:
+        return [], []
+
+    log(f"Начинаем сбор лотов для {len(new_announcements)} новых объявлений Mitwork...")
+
     semaphore = asyncio.Semaphore(CONCURRENT_ANNOUNCEMENT_FETCHES)
 
-    tasks = [
-        asyncio.create_task(_process_single_announcement_for_lots(session, ann, semaphore))
-        for ann in new_announcements
-    ]
+    async def process_one(ann: Dict) -> tuple[Dict | None, List[Dict]]:
+        try:
+            lots = await _process_single_announcement_for_lots(session, ann, semaphore)
+            if lots:  # если хоть один лот спарсился
+                return ann, lots
+            else:
+                log(f"Объявление {ann['id']} исключено: нет лотов", level="info")
+                return None, []
+        except Exception as e:
+            log(f"Необработанное исключение при обработке объявления {ann.get('id')}: {e}", level="error")
+            return None, []
 
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    results = await asyncio.gather(*(process_one(ann) for ann in new_announcements))
 
+    successful_announcements = []
     all_lots = []
-    for res in results:
-        if isinstance(res, Exception):
-            log(f"Ошибка при сборе лотов: {res}", level="error")
-        else:
-            all_lots.extend(res)
+    for ann, lots in results:
+        if ann:
+            successful_announcements.append(ann)
+            all_lots.extend(lots)
 
-    log(f"Собрано {len(all_lots)} лотов.")
-    return all_lots
+    log(f"Успешно обработано {len(successful_announcements)} из {len(new_announcements)} объявлений. "
+        f"Собрано {len(all_lots)} лотов.")
+    
+    return successful_announcements, all_lots

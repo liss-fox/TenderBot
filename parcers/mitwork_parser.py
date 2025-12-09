@@ -19,11 +19,17 @@ from logger import log
 
 async def update_mitwork_announcements(bot):
     log("Запускается процедура обновления объявлений и лотов Mitwork.kz.")
-
     try:
-        async with aiohttp.ClientSession() as session:
-            # 1. Загружаем все актуальные объявления с сайта
-            all_announcements = await _fetch_announcements(session)
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=30),
+            ) as session:
+
+            # 1. Загружаем все актуальные объявления, передавая одну и ту же сессию
+            all_announcements = await collect_mitwork_announcements(
+                session=session,
+                num_pages_to_parse=PAGES_TO_FETCH_MITWORK
+            )
+
             if not all_announcements:
                 log("Не удалось собрать объявления Mitwork с сайта.", level="warning")
                 return
@@ -34,14 +40,14 @@ async def update_mitwork_announcements(bot):
                 log("Нет новых объявлений Mitwork для обработки.", level="info")
                 return
 
-            # 3. Сохраняем новые объявления + чистим старые
-            inserted_count, deleted_count = await _save_and_cleanup(new_announcements)
+            # 3. Собираем и сохраняем лоты только для новых объявлений
+            new_announcements, new_lots = await collect_mitwork_lots(session, new_announcements)
 
-            # 4. Собираем и сохраняем лоты только для новых объявлений
-            new_lots = await _enrich_with_lots(session, new_announcements)
+            # 4. Запускаем фильтрацию и рассылку
+            await filter_new_items_mitwork(new_announcements, new_lots, bot)
 
-            # 5. Запускаем фильтрацию и рассылку
-            await _start_filtration(new_announcements, new_lots, bot)
+            # 5. Сохраняем новые объявления + чистим старые
+            inserted_count, deleted_count = await save_new_mitwork_data(new_announcements, new_lots)
 
             log(f"Обновление Mitwork завершено: "
                 f"объявлений +{inserted_count}/-{deleted_count}, "
@@ -51,17 +57,8 @@ async def update_mitwork_announcements(bot):
         log(f"Критическая ошибка в update_mitwork_announcements: {e}", level="error")
 
 
-async def _fetch_announcements(session) -> List[Dict]:
-    announcements = await collect_mitwork_announcements(PAGES_TO_FETCH_MITWORK)
-    if not announcements:
-        log("Не удалось собрать объявления Mitwork с сайта.", level="warning")
-        return []
-    log(f"С сайта Mitwork загружено {len(announcements)} объявлений.")
-    return announcements
-
-
 async def _find_new_announcements(all_announcements: List[Dict]) -> List[Dict]:
-    existing_ids = await get_latest_mitwork_announcement_ids(limit=1000)
+    existing_ids = await get_latest_mitwork_announcement_ids(limit=ID_CHECK_LIMIT_MITWORK_ANNOUNCEMENTS)
     
     if len(existing_ids) == 0:
         log("[CRITICAL] Не удалось получить последние ID Mitwork из БД. "
@@ -79,9 +76,18 @@ async def _find_new_announcements(all_announcements: List[Dict]) -> List[Dict]:
     return new_announcements
 
 
-async def _save_and_cleanup(new_announcements: List[Dict]) -> tuple[int, int]:
-    inserted_count = await insert_announcements(new_announcements, "mitwork")
-    log(f"Вставлено {inserted_count} новых объявлений Mitwork в БД.")
+async def save_new_mitwork_data(new_announcements: List[Dict], new_lots: List[Dict]) -> tuple[int, int]:
+    if not new_announcements:
+        return 0, 0
+    
+    # 1. Сохраняем объявления
+    inserted_ann_count = await insert_announcements(new_announcements, "mitwork")
+    log(f"Вставлено {inserted_ann_count} новых объявлений Mitwork в БД.")
+
+    # 2. Сохраняем лоты
+    if new_lots:
+        inserted_lots_count = await insert_mitwork_lots_batch(new_lots) 
+        log(f"Вставлено {inserted_lots_count} новых лотов Mitwork в БД.")
 
     current_count = get_current_announcement_count_from_db("mitwork")
     deleted_count = 0
@@ -94,31 +100,4 @@ async def _save_and_cleanup(new_announcements: List[Dict]) -> tuple[int, int]:
     else:
         log(f"Лимит Mitwork не превышен ({current_count}). Удаление не требуется.")
 
-    return inserted_count, deleted_count
-
-
-async def _enrich_with_lots(session, new_announcements: List[Dict]) -> List[Dict]:
-    if not new_announcements:
-        return []
-
-    log(f"Собираем лоты для {len(new_announcements)} новых объявлений Mitwork...")
-    all_new_lots = await collect_mitwork_lots(session, new_announcements)
-
-    if not all_new_lots:
-        log("Лоты не найдено на сайте.", level="warning")
-        return []
-
-    inserted_count = await insert_mitwork_lots_batch(all_new_lots)
-    log(f"Успешно вставлено {inserted_count} новых лотов Mitwork (батч).")
-
-    # Возвращаем все лоты — они уже в БД
-    return all_new_lots
-
-
-async def _start_filtration(announcements: List[Dict], lots: List[Dict], bot):
-    if not announcements and not lots:
-        log("Нет новых данных для фильтрации Mitwork.", level="info")
-        return
-
-    log(f"Запускается фильтрация: {len(announcements)} объявлений, {len(lots)} лотов.")
-    await filter_new_items_mitwork(announcements, lots, bot)
+    return inserted_ann_count, deleted_count
