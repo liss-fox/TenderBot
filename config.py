@@ -59,8 +59,18 @@ UPDATE_INTERVAL_SECONDS = 5 * 60  # Интервал обновления: 10 м
 CHECK_ACTIVE_SUBSCRIPTIONS_INTERVAL = 1 # In hours
 
 KEYWORD_LIMIT_NOTIFICATION_COOLDOWN_HOURS = 1 # In hours
+ALL_PROXIES_DOWN_NOTIFICATION_COOLDOWN_MINUTES = 30 # In minutes
 
 PROXY_MAX_ERROR_COUNT = 5 # Сколько последовательных ошибок прокси выдержит до "бана"
 PROXY_COOLDOWN_TIME = 1200 # Время "отдыха" прокси в секундах (20 минут)
 PROXY_MANAGER_MAX_WAIT_TIME = 900 # Максимальное время ожидания, если все прокси недоступны (15 минут)
 PROXY_RELOAD_PROXIES_INTERVAL = 300 # Как часто перезагружать список прокси из БД в секундах (5 минут)
+
+MITWORK_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
+    'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Referer': 'https://www.google.com/',
+    'DNT': '1',
+    'Connection': 'keep-alive'
+}

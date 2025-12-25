@@ -8,6 +8,7 @@ from bot_instance import bot
 
 import db_proxy
 
+from notifications import notify_admin_all_proxies_down
 from config import (
     PROXY_MAX_ERROR_COUNT,
     PROXY_COOLDOWN_TIME,
@@ -121,8 +122,6 @@ class ProxyManager:
         if not self.notified_all_down:
             self.notified_all_down = True
             log("Все прокси недоступны! Уведомляю админа...", level="critical")
-
-            from notifications import notify_admin_all_proxies_down
             
             proxies_list: list[str] = list(self.proxy_states.keys())
             asyncio.create_task(
@@ -183,34 +182,33 @@ class ProxyManager:
 
     async def get_proxy(self) -> Optional[str]:
         """
-        Главный цикл получения прокси. Ожидает, пока не появится доступный прокси
-        или пока не будет превышен максимальный таймаут ожидания.
+        Возвращает URL доступного прокси из пула немедленно.
+        Если в данный момент нет здорового прокси — возвращает None без ожидания.
         """
-        start_wait_time = time.time()
+        # 1. Проверка на необходимость перезагрузки списка прокси (если настроено)
+        await self._check_and_reload_proxies()
 
-        while True:
-            # 1. Проверка на необходимость и выполнение перезагрузки
-            await self._check_and_reload_proxies()
+        # 2. Если пул полностью пуст — сразу None
+        if not self.proxies:
+            # Опционально: логируем только один раз, чтобы не спамить
+            if not self.notified_all_down:
+                log("КРИТИЧЕСКИ: Пул прокси пуст. Загрузка новых прокси не удалась или не настроена.", level="critical")
+                self.notified_all_down = True
+            return None
 
-            # 2. Обработка пула
-            if not self.proxies:
-                if await self._handle_all_proxies_down(start_wait_time) is None:
-                    return None # Превышен максимальный таймаут
-                continue
-            else:
-                if self.notified_all_down:
-                    self.notified_all_down = False
-                    log("Прокси снова доступны — снимаю критическое уведомление.", level="info")
+        # 3. Ищем здоровый прокси в текущем пуле
+        proxy_url = await self._find_available_proxy()
 
-            # 4. Ищем доступный прокси в очереди
-            proxy_url = await self._find_available_proxy()
+        if proxy_url:
+            # Если ранее было критическое состояние — снимаем флаг
+            if self.notified_all_down:
+                self.notified_all_down = False
+                log("Прокси снова доступны — снимаю критическое уведомление.", level="info")
+            return proxy_url
 
-            if proxy_url:
-                return proxy_url # Прокси найден!
-            
-            # 5. Если все прокси в очереди временно недоступны, ждём 10 секунд и повторяем
-            log("Все прокси в текущем пуле временно забанены/недоступны. Ожидание 10с...", level="info")
-            await asyncio.sleep(10)
+        # 4. Нет доступного прокси прямо сейчас — возвращаем None
+        log("В данный момент нет здоровых прокси в пуле. Попытка будет провалена (ретрай на уровне fetch).", level="info")
+        return None
 
 
     async def mark_proxy_success(self, proxy_url: str | None) -> None:
@@ -294,8 +292,6 @@ class ProxyManager:
                 # Отправляем список всех известных прокси для удобства админа
                 # Список формируем из ключей proxy_states, так как это полный список известных прокси
                 proxies_list: list[str] = list(self.proxy_states.keys()) 
-                
-                from notifications import notify_admin_all_proxies_down
 
                 asyncio.create_task(notify_admin_all_proxies_down(self.bot, proxies_list, self))
 

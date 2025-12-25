@@ -4,14 +4,14 @@ from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, C
 from db import get_internal_user_id_from_telegram_id_db, get_user_info_by_internal_id, get_all_subscriptions_data
 from db_notifications import get_last_notification_time, log_notification_sent
 from keyboards import get_expired_subscription_keyboard
-from config import ADMIN_IDS, KEYWORD_LIMIT_NOTIFICATION_COOLDOWN_HOURS
+from config import ADMIN_IDS, KEYWORD_LIMIT_NOTIFICATION_COOLDOWN_HOURS, ALL_PROXIES_DOWN_NOTIFICATION_COOLDOWN_MINUTES
 from logger import log
 from typing import Optional, Dict, Any, Union, List
 from datetime import datetime, timedelta
-from proxy_manager import proxy_manager
 import time
 
 NOTIFICATION_TYPE_KEYWORD_LIMIT = "keyword_limit_exceeded"
+NOTIFICATION_TYPE_ALL_PROXIES_DOWN = "all_proxies_down"
 
 def get_registered_user_name(user_data: Optional[Union[Dict[str, Any], sqlite3.Row]],
                              internal_user_id: Optional[int]) -> str:
@@ -344,11 +344,19 @@ async def notify_admin_all_proxies_down(bot: Bot, proxy_urls: List[str], manager
     
     # 2. Отправка сообщения админам
     for admin_id in ADMIN_IDS:
+        last_sent = await get_last_notification_time(admin_id, NOTIFICATION_TYPE_ALL_PROXIES_DOWN)
+
+        if last_sent and (datetime.now() - last_sent) < timedelta(minutes=ALL_PROXIES_DOWN_NOTIFICATION_COOLDOWN_MINUTES):
+            log(f"Уведомление 'all_proxies_down' админу {admin_id} уже отправлялось недавно ({last_sent}). Пропускаем.", level="info")
+            continue
+
         try:
             await bot.send_message(
                 chat_id=admin_id,
                 text=message_to_admins,
                 parse_mode="Markdown"
             )
+            await log_notification_sent(admin_id, NOTIFICATION_TYPE_ALL_PROXIES_DOWN)
+            log(f"Критическое уведомление о прокси отправлено админу {admin_id}", level="critical")
         except Exception as e:
-            log(f"Ошибка при отправке критического уведомления админу {admin_id} о сбое прокси: {e}", level="error")
+            log(f"Ошибка при отправке критического уведомления админу {admin_id}: {e}", level="error")

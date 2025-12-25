@@ -3,6 +3,7 @@ import sqlite3
 from datetime import datetime, timedelta
 from typing import Optional, Dict, List, Any, Callable
 from logger import log
+from config import ADMIN_IDS
 
 DATABASE_NAME = "main.db"
 

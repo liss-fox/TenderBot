@@ -258,7 +258,7 @@ async def send_announcement_to_user(bot, user_id, announcement, filter_data):
         msg_text += (
             f"🌍 *Регион:* {region_name}\n"
             f"🆔 *ID:* `{announcement_id_for_callbacks}`\n"
-            f"🏷 *Признаки:* {signs}"
+            f"🏷 *Признаки:* {signs}\n"
             f"👤 *Поставщик:* {supplier if supplier else '—'}\n"
         )
 

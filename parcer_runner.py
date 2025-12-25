@@ -7,7 +7,7 @@ from config import (
 from logger import log
 from db import init_db_async, count_announcements
 from parcers.goszakup_parser import update_goszakup_announcements
-from parcers.mitwork_parser import update_mitwork_announcements
+from parcers.mitwork import update_mitwork_announcements
 
 
 async def run_forever(bot):
